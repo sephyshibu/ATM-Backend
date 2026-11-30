@@ -7,6 +7,7 @@ import { AuditService } from "../audit/audit.service"
 import { badRequest, conflict, forbidden, notFound } from "../common/errors"
 import { actorLabel, type RequestUser } from "../common/request-user"
 import { FactsService } from "../knowledge/facts.service"
+import { JobQueue } from "../jobs/job-queue.service"
 import { PrismaService } from "../prisma/prisma.service"
 import { GatesService, type GateValue } from "./gates.service"
 import { EVENTS, FLAG_LABELS, isClosed, LANE_LABELS, LANES, moveLabel, MOVES, type Lane, type MoveDef, type Pos, posLabel, STAGE_LABELS, STAGES, type Stage } from "./journey"
@@ -17,6 +18,8 @@ import type { EventDto, MoveDto, OpenLeadDto, OverrideDto, UndoDto } from "./lea
 // undone (newest first) by people with "Undo automatic moves"; anything else can be forced with "Override".
 
 const SECTION = "Leads"
+/** "Send automatically" waits this long after a lead reaches Target, so a move made by mistake can be taken back. */
+const AUTO_SEND_GRACE_MS = 5 * 60_000
 type Db = Prisma.TransactionClient
 
 const brandSelect = { id: true, name: true, domain: true, archivedAt: true, routingCode: true, tierCode: true, kbStatus: true, organisation: { select: { id: true, name: true, excluded: true } } } as const
@@ -39,6 +42,7 @@ export class JourneyService {
     private readonly audit: AuditService,
     private readonly gates: GatesService,
     private readonly facts: FactsService,
+    private readonly queue: JobQueue,
   ) {}
 
   // ---------------------------------------------------------------- Reading
@@ -180,6 +184,13 @@ export class JourneyService {
       where: { id: l.id },
       data: { stage: to.stage, lane: to.lane, laneUntil: toUntil, flags, ...(stageChanged || to.lane !== l.lane ? { stageChangedAt: new Date() } : {}), closedAt: closed ? (l.closedAt ?? new Date()) : null },
     })
+    // "Send automatically" (Settings → Outreach, key "outreach.auto"): a lead arriving at Target is queued for lemlist
+    // with this move (so the job only exists if the move commits) and runs 5 minutes later. Undoing back to Target doesn't send.
+    const reachedTarget = to.stage === "target" && !to.lane && !(l.stage === "target" && !l.lane) && move.kind !== "undo"
+    if (reachedTarget) {
+      const auto = await db.integrationState.findUnique({ where: { key: "outreach.auto" } })
+      if ((auto?.value as { on?: boolean } | null)?.on === true) await this.queue.enqueue("lemlist.auto_push", { leadId: l.id }, { db, createdById: move.by?.id ?? null, maxAttempts: 3, runAt: new Date(Date.now() + AUTO_SEND_GRACE_MS) })
+    }
     const row = await db.leadMove.create({
       data: {
         leadId: l.id,

@@ -39,6 +39,13 @@ export function readConfig() {
       /** 64 hex characters (32 bytes). Encrypts stored calendar tokens and signs the connect request. */
       encKey: (env.CALENDAR_ENC_KEY ?? "").trim(),
     },
+    /** lemlist: the API key and the webhook's shared secret are server secrets (env / secrets manager), never in the database. */
+    lemlist: {
+      apiKey: (env.LEMLIST_API_KEY ?? "").trim(),
+      webhookSecret: (env.LEMLIST_WEBHOOK_SECRET ?? "").trim(),
+      /** The public https address lemlist posts events to: <your backend>/api/v1/webhooks/lemlist. */
+      webhookUrl: (env.LEMLIST_WEBHOOK_URL ?? "").trim(),
+    },
     seedAdminEmails: list(env.SEED_ADMIN_EMAILS),
     sessionDays: num(env.SESSION_DAYS, 7),
     inviteDays: num(env.INVITE_DAYS, 7),
@@ -68,6 +75,7 @@ export function readConfig() {
   }
   if (production && (!config.google.clientId || !config.google.clientSecret)) throw new Error("GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET are required when APP_ENV=production.")
   if (!!config.storage.accessKeyId !== !!config.storage.secretAccessKey) throw new Error("Set both S3_ACCESS_KEY_ID and S3_SECRET_ACCESS_KEY, or neither (to use the server's IAM role).")
+  if (config.lemlist.webhookSecret && config.lemlist.webhookSecret.length < 32) throw new Error("LEMLIST_WEBHOOK_SECRET must be at least 32 characters (run: openssl rand -hex 32).")
   if (config.calendar.encKey && !/^[0-9a-fA-F]{64}$/.test(config.calendar.encKey)) throw new Error("CALENDAR_ENC_KEY must be 64 hex characters (run: openssl rand -hex 32).")
   if (config.mail.transport === "smtp" && !config.mail.smtpHost) throw new Error("SMTP_HOST is required when MAIL_TRANSPORT=smtp.")
   return config

@@ -274,6 +274,35 @@ Set up once:
 4. For the booking emails, put a page's link in Configuration → Booking emails → Booking page link
    (`{{bookingLink}}`).
 
+## Outreach through lemlist (Phase 3, step 9)
+
+lemlist only sends; the CRM keeps the contacts, the wording and the journey.
+
+- **Campaigns**: one lemlist campaign per approved template version (`[ATM CRM] <template> · v3`; the CRM knows its campaigns by their lemlist id, never by name), made the first time
+  a lead uses it: 7 email steps whose subject and body are `{{atm_subject_N}}` / `{{atm_body_N}}`, the template's
+  delays, the chosen sender, "stop on reply" on, leads launched automatically.
+- **Sending a lead** (brand → Emails → Send to lemlist; only at Target; "Approve the weekly batch"): the CRM fills
+  the 7 emails from verified data, saves exactly that wording, and a background job adds the main contact to the
+  campaign with the wording as custom variables. One send per lead (unique), and lemlist's "already in this
+  campaign" counts as done, so a retry never makes a second lemlist lead. `deduplicate=true` also refuses an
+  email that is already in another lemlist campaign.
+- **Webhook** `POST /api/v1/webhooks/lemlist`: lemlist echoes our shared secret in every event (it has no
+  signature), checked in constant time. The raw event is saved first, unique by lemlist's activity id, so a repeat
+  is ignored; a job then applies it: first email sent → **Contacted**; reply → **Reply received** flag;
+  unsubscribe / bounce → **Suppressed** (bounce also marks the email Bounced). Opens, clicks and later emails are
+  recorded on the brand's timeline (Emails tab) without moving anything.
+- **Control**: Settings → Outreach → **Pause all outreach** (pauses every ATM campaign, blocks new sends; with a
+  reason); organisation ⋯ → **Stop outreach** (pauses that company's leads in lemlist, blocks new sends).
+- **Rate limit**: every call goes through one queue: at most 18 calls per rolling 2 seconds (lemlist allows 20),
+  a 429 waits for Retry-After, network errors and 5xx retry with back-off.
+- **Secrets**: `LEMLIST_API_KEY` and `LEMLIST_WEBHOOK_SECRET` are server secrets (env / AWS Secrets Manager), never
+  stored in the database or shown (only the key's last 4 characters).
+
+Set up: put `LEMLIST_API_KEY`, `LEMLIST_WEBHOOK_SECRET` (`openssl rand -hex 32`) and `LEMLIST_WEBHOOK_URL` (public
+https address of `<backend>/api/v1/webhooks/lemlist`; for local testing a tunnel such as cloudflared or ngrok) in
+`.env`, run `npx prisma migrate dev --name lemlist`, restart, then Settings → Outreach → pick the sender →
+Register the webhook.
+
 ## API (all under `/api/v1`)
 
 | Method | Path | Permission |
@@ -307,6 +336,11 @@ Set up once:
 | POST | `/knowledge/brands/:brandId/dossiers` (multipart `file`), `/knowledge/brands/:brandId/links`, `/knowledge/dossiers/:id/{retry,archive,restore}` | kb.enter_facts or kb.import |
 | POST | `/knowledge/dossiers/:id/check` (note, versionDate), `/knowledge/dossiers/:id/uncheck` (reason) | kb.enter_facts, kb.import, kb.verify_facts or kb.verify_own_facts; the person who added the dossier may check it (recorded as self-checked) |
 | PUT | `/knowledge/brands/:brandId/facts/:key` | kb.enter_facts |
+| GET | `/outreach/status` | settings.view |
+| POST | `/outreach/sender`, `/outreach/webhook` | settings.edit |
+| POST | `/outreach/leads/:id/push`, `/outreach/push`, `/outreach/pause`, `/outreach/organisations/:id/stop` | outreach.approve_batch |
+| GET | `/outreach/brands/:brandId` | records.view |
+| POST | `/webhooks/lemlist` (lemlist; shared secret in the body) | public |
 | GET/POST/PUT | `/scheduling/calendar`, `/scheduling/calendar/{connect,disconnect}`, `/scheduling/event-types[/:id[/archive|/restore]]`, `/scheduling/bookings[?when=past|cancelled]`, `/scheduling/bookings/:id/cancel` | records.view (your own only) |
 | GET | `/calendar/google/callback` (Google's redirect; signed state) | public |
 | GET/POST | `/public/book/:handle[/slots]`, `/public/booking/:token[/slots|/reschedule|/cancel]` | public, rate-limited |

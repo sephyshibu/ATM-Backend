@@ -287,6 +287,10 @@ model Organisation {
   exclusionReason String?   @map("exclusion_reason")
   excludedAt      DateTime? @map("excluded_at")
   excludedById    String?   @map("excluded_by_id") @db.Uuid
+  /// Outreach stopped for this company: its people's sequences are paused in lemlist and nothing new is sent.
+  outreachStoppedAt     DateTime? @map("outreach_stopped_at")
+  outreachStoppedById   String?   @map("outreach_stopped_by_id") @db.Uuid
+  outreachStoppedReason String?   @map("outreach_stopped_reason")
   /// Values of the organisation fields added in Settings → Fields, by field key.
   custom          Json      @default("{}")
   createdAt    DateTime  @default(now()) @map("created_at")
@@ -1072,4 +1076,87 @@ model Booking {
   @@index([hostUserId, startsAt])
   @@index([inviteeEmail])
   @@map("booking")
+}
+
+// ---------------------------------------------------------------- lemlist (Step 9)
+
+/// Small state the lemlist connection keeps: the registered webhook, the chosen sender, the global pause.
+model IntegrationState {
+  key       String   @id
+  value     Json
+  updatedAt DateTime @updatedAt @map("updated_at")
+  updatedBy String?  @map("updated_by")
+
+  @@map("integration_state")
+}
+
+/// The lemlist campaign made for one approved template version. Its 7 email steps are {{atm_subject_N}} /
+/// {{atm_body_N}}: each lead carries its own wording as custom variables.
+model LemlistCampaign {
+  id                String    @id @default(uuid()) @db.Uuid
+  templateVersionId String    @unique @map("template_version_id") @db.Uuid
+  lemlistCampaignId String    @unique @map("lemlist_campaign_id")
+  sequenceId        String?   @map("sequence_id")
+  name              String
+  /// creating (steps being added) | ready | paused
+  state             String    @default("creating")
+  stepsAdded        Int       @default(0) @map("steps_added")
+  createdAt         DateTime  @default(now()) @map("created_at")
+  updatedAt         DateTime  @updatedAt @map("updated_at")
+
+  @@map("lemlist_campaign")
+}
+
+/// One lead sent to lemlist. `leadId` is unique: a retry reuses this row and never makes a second lemlist lead.
+/// `variables` keeps exactly the wording that was sent.
+model OutreachSend {
+  id                String    @id @default(uuid()) @db.Uuid
+  leadId            String    @unique @map("lead_id") @db.Uuid
+  brandId           String    @map("brand_id") @db.Uuid
+  personId          String?   @map("person_id") @db.Uuid
+  email             String
+  templateVersionId String    @map("template_version_id") @db.Uuid
+  templateName      String    @map("template_name")
+  version           Int
+  variables         Json      @default("{}")
+  /// queued | pushed | failed | paused
+  status            String    @default("queued")
+  error             String?
+  lemlistCampaignId String?   @map("lemlist_campaign_id")
+  lemlistLeadId     String?   @map("lemlist_lead_id")
+  pushedAt          DateTime? @map("pushed_at")
+  pausedAt          DateTime? @map("paused_at")
+  createdAt         DateTime  @default(now()) @map("created_at")
+  createdById       String?   @map("created_by_id") @db.Uuid
+  updatedAt         DateTime  @updatedAt @map("updated_at")
+
+  @@index([brandId])
+  @@index([lemlistCampaignId, email])
+  @@map("outreach_send")
+}
+
+/// Every lemlist webhook, saved raw before anything else (the secret removed). `activityId` (lemlist's act_…)
+/// is unique, so the same event is handled once even if lemlist sends it twice.
+model LemlistEvent {
+  id          String    @id @default(uuid()) @db.Uuid
+  activityId  String    @unique @map("activity_id")
+  type        String
+  campaignId  String?   @map("campaign_id")
+  leadEmail   String?   @map("lead_email")
+  sequenceStep Int?     @map("sequence_step")
+  occurredAt  DateTime? @map("occurred_at")
+  payload     Json
+  receivedAt  DateTime  @default(now()) @map("received_at")
+  /// received | done | unmatched | failed
+  status      String    @default("received")
+  /// What it did: "Moved to Contacted", "Recorded (no move: …)".
+  outcome     String?
+  sendId      String?   @map("send_id") @db.Uuid
+  leadId      String?   @map("lead_id") @db.Uuid
+  brandId     String?   @map("brand_id") @db.Uuid
+  processedAt DateTime? @map("processed_at")
+
+  @@index([brandId, receivedAt])
+  @@index([status])
+  @@map("lemlist_event")
 }

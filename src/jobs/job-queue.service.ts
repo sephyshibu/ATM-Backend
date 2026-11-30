@@ -86,11 +86,14 @@ export class JobQueue implements OnModuleInit, OnModuleDestroy {
 
   // ---------------------------------------------------------------- Worker
 
+  // The job columns are "timestamp without time zone" holding UTC (as Prisma writes them), so raw SQL compares them
+  // with now() in UTC. A bare now() would follow the database's own timezone (e.g. Asia/Kolkata) and run delayed
+  // jobs hours early.
   private async work() {
     if (this.busy) return
     this.busy = true
     try {
-      await this.prisma.$executeRaw`UPDATE "job" SET status = 'failed', locked_at = NULL, locked_by = NULL, run_at = now(), last_error = 'Stopped while running (the app restarted?). Trying again.' WHERE status = 'running' AND locked_at < now() - interval '15 minutes'`
+      await this.prisma.$executeRaw`UPDATE "job" SET status = 'failed', locked_at = NULL, locked_by = NULL, run_at = (now() AT TIME ZONE 'UTC'), last_error = 'Stopped while running (the app restarted?). Trying again.' WHERE status = 'running' AND locked_at < (now() AT TIME ZONE 'UTC') - interval '15 minutes'`
       for (let i = 0; i < 20; i++) {
         const job = await this.claim()
         if (!job) break
@@ -105,8 +108,8 @@ export class JobQueue implements OnModuleInit, OnModuleDestroy {
 
   private async claim() {
     const rows = await this.prisma.$queryRaw<{ id: string }[]>`
-      UPDATE "job" SET status = 'running', locked_at = now(), locked_by = ${this.workerId}, started_at = now(), attempts = attempts + 1
-      WHERE id = (SELECT id FROM "job" WHERE status IN ('queued', 'failed') AND run_at <= now() ORDER BY run_at LIMIT 1 FOR UPDATE SKIP LOCKED)
+      UPDATE "job" SET status = 'running', locked_at = (now() AT TIME ZONE 'UTC'), locked_by = ${this.workerId}, started_at = (now() AT TIME ZONE 'UTC'), attempts = attempts + 1
+      WHERE id = (SELECT id FROM "job" WHERE status IN ('queued', 'failed') AND run_at <= (now() AT TIME ZONE 'UTC') ORDER BY run_at LIMIT 1 FOR UPDATE SKIP LOCKED)
       RETURNING id`
     return rows[0] ? this.prisma.job.findUnique({ where: { id: rows[0].id } }) : null
   }
