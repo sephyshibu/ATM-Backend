@@ -1,7 +1,7 @@
 import { Body, Controller, Get, HttpCode, Param, ParseUUIDPipe, Post, Req } from "@nestjs/common"
 import { Throttle } from "@nestjs/throttler"
 import { Transform } from "class-transformer"
-import { ArrayMaxSize, ArrayMinSize, IsArray, IsBoolean, IsOptional, IsString, IsUUID, MaxLength } from "class-validator"
+import { ArrayMaxSize, ArrayMinSize, IsArray, IsBoolean, IsIn, IsOptional, IsString, IsUUID, MaxLength } from "class-validator"
 
 import { CurrentUser, Public, RequirePermissions } from "../common/decorators"
 import { requestIp, type AppRequest, type RequestUser } from "../common/request-user"
@@ -14,6 +14,11 @@ class PushManyDto {
 }
 class AutoDto {
   @IsBoolean() on!: boolean
+  /** "sequence" (leads reaching Target) or "booking" (replies marked Interested). */
+  @IsOptional() @IsIn(["sequence", "booking"]) which?: "sequence" | "booking"
+}
+class PushOneDto {
+  @IsOptional() @IsIn(["sequence", "booking"]) kind?: "sequence" | "booking"
 }
 class SenderDto {
   @IsString() @MaxLength(60) userId!: string
@@ -55,7 +60,7 @@ export class OutreachController {
   @Post("auto")
   @RequirePermissions("outreach.approve_batch")
   auto(@Body() dto: AutoDto, @CurrentUser() me: RequestUser, @Req() req: AppRequest) {
-    return this.o.setAuto(dto.on, me, requestIp(req))
+    return this.o.setAuto(dto.on, me, requestIp(req), dto.which ?? "sequence")
   }
 
   @Post("pause")
@@ -72,8 +77,8 @@ export class OutreachController {
 
   @Post("leads/:id/push")
   @RequirePermissions("outreach.approve_batch")
-  push(@Param("id", ParseUUIDPipe) id: string, @CurrentUser() me: RequestUser, @Req() req: AppRequest) {
-    return this.o.push(id, me, requestIp(req))
+  push(@Param("id", ParseUUIDPipe) id: string, @Body() dto: PushOneDto, @CurrentUser() me: RequestUser, @Req() req: AppRequest) {
+    return this.o.push(id, me, requestIp(req), dto.kind ?? "sequence")
   }
 
   @Post("push")

@@ -125,3 +125,18 @@ export const showUsd = (v: unknown) => (v === null || v === undefined ? "—" : 
 /** Columns every record table shares, for "who archived it" and "who last changed it". */
 export const archiveData = (me: { id: string }) => ({ archivedAt: new Date(), archivedById: me.id, updatedById: me.id })
 export const restoreData = (me: { id: string }) => ({ archivedAt: null, archivedById: null, updatedById: me.id })
+
+/**
+ * A contact whose organisation is archived, or whose every brand is archived (and who had at least one), no longer
+ * holds their email: someone new can be added with it. They stay in Records, unchanged and restorable.
+ */
+export const isStaleContact = (p: { organisation: { archivedAt: Date | null }; brands: { brand: { archivedAt: Date | null } }[] }) =>
+  !!p.organisation.archivedAt || (p.brands.length > 0 && p.brands.every((b) => !!b.brand.archivedAt))
+
+export const contactInclude = { organisation: true, brands: { where: { removedAt: null }, select: { brand: { select: { archivedAt: true } } } } } as const
+
+/** The live contact that holds an email (one per email), or null. Stale contacts (see above) don't count. */
+export async function emailOwner(db: Db, email: string, exceptId?: string) {
+  const rows = await db.person.findMany({ where: { email, archivedAt: null, ...(exceptId ? { id: { not: exceptId } } : {}) }, include: contactInclude, orderBy: { createdAt: "desc" } })
+  return rows.find((p) => !isStaleContact(p)) ?? null
+}

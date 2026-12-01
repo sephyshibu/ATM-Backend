@@ -191,6 +191,18 @@ export class JourneyService {
       const auto = await db.integrationState.findUnique({ where: { key: "outreach.auto" } })
       if ((auto?.value as { on?: boolean } | null)?.on === true) await this.queue.enqueue("lemlist.auto_push", { leadId: l.id }, { db, createdById: move.by?.id ?? null, maxAttempts: 3, runAt: new Date(Date.now() + AUTO_SEND_GRACE_MS) })
     }
+    // Outreach after a reply. Interested (Contacted → Warm): the booking emails are queued for lemlist when
+    // "outreach.booking_auto" is on. Any other way out of Contacted or Warm (not interested, not now, suppressed, a
+    // booked call…): the lead's lemlist emails are stopped. Putting a lead on hold doesn't stop them.
+    const fromOut = !l.lane && (l.stage === "contacted" || l.stage === "warm")
+    const interested = l.stage === "contacted" && !l.lane && to.stage === "warm" && !to.lane && move.kind !== "undo"
+    const stays = to.stage === l.stage && to.lane === l.lane
+    if (interested) {
+      const auto = await db.integrationState.findUnique({ where: { key: "outreach.booking_auto" } })
+      if ((auto?.value as { on?: boolean } | null)?.on === true) await this.queue.enqueue("lemlist.booking_push", { leadId: l.id }, { db, createdById: move.by?.id ?? null, maxAttempts: 3, runAt: new Date(Date.now() + AUTO_SEND_GRACE_MS) })
+    } else if (fromOut && !stays && to.lane !== "on_hold") {
+      await this.queue.enqueue("lemlist.stop_lead", { leadId: l.id, why: `${posLabel(l)} → ${posLabel(to)}` }, { db, createdById: move.by?.id ?? null, maxAttempts: 6 })
+    }
     const row = await db.leadMove.create({
       data: {
         leadId: l.id,

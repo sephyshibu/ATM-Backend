@@ -451,15 +451,15 @@ export class TemplatesService {
    * What goes to lemlist for a brand: its outreach template's approved version, every email filled in, and the
    * contact. Refused (with the reasons) when no template fits, a merge field is empty, or there's no contact email.
    */
-  async forPush(brandId: string) {
+  async forPush(brandId: string, kind: TemplateKind = "sequence") {
     const v = await this.valuesFor(this.prisma, brandId)
-    const r = await this.resolve(this.prisma, v.brand, "sequence")
+    const r = await this.resolve(this.prisma, v.brand, kind)
     const problems: string[] = []
-    if (!r.template || !r.version) problems.push("No outreach template fits this brand (Settings → Template matrix).")
+    if (!r.template || !r.version) problems.push(`No ${kind === "booking" ? "booking" : "outreach"} template fits this brand (Settings → Template matrix).`)
     if (!v.contact) problems.push("The brand has no contact.")
     else if (!v.contact.email) problems.push(`${v.contact.name} has no email.`)
     if (!r.template || !r.version || problems.length) return { ok: false as const, problems }
-    const rendered = this.render("sequence", r.version.steps as Step[], r.version.openingFallback, v.values)
+    const rendered = this.render(kind, r.version.steps as Step[], r.version.openingFallback, v.values)
     if (rendered.missing.length) problems.push(`Empty in the emails: ${rendered.missing.join(", ")}. Fill them on the brand, or give them a fallback in the template.`)
     if (problems.length) return { ok: false as const, problems }
     return {

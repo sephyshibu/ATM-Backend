@@ -1098,7 +1098,7 @@ model LemlistCampaign {
   lemlistCampaignId String    @unique @map("lemlist_campaign_id")
   sequenceId        String?   @map("sequence_id")
   name              String
-  /// creating (steps being added) | ready | paused
+  /// creating (steps being added) | ready | paused | needs_launch
   state             String    @default("creating")
   stepsAdded        Int       @default(0) @map("steps_added")
   createdAt         DateTime  @default(now()) @map("created_at")
@@ -1107,11 +1107,13 @@ model LemlistCampaign {
   @@map("lemlist_campaign")
 }
 
-/// One lead sent to lemlist. `leadId` is unique: a retry reuses this row and never makes a second lemlist lead.
+/// One lead sent to lemlist, once per kind. (leadId, kind) is unique: a retry reuses this row and never makes a second lemlist lead.
 /// `variables` keeps exactly the wording that was sent.
 model OutreachSend {
   id                String    @id @default(uuid()) @db.Uuid
-  leadId            String    @unique @map("lead_id") @db.Uuid
+  leadId            String    @map("lead_id") @db.Uuid
+  /// sequence (the outreach emails) | booking (the booking email and its reminder, after an Interested reply)
+  kind              String    @default("sequence")
   brandId           String    @map("brand_id") @db.Uuid
   personId          String?   @map("person_id") @db.Uuid
   email             String
@@ -1130,6 +1132,7 @@ model OutreachSend {
   createdById       String?   @map("created_by_id") @db.Uuid
   updatedAt         DateTime  @updatedAt @map("updated_at")
 
+  @@unique([leadId, kind])
   @@index([brandId])
   @@index([lemlistCampaignId, email])
   @@map("outreach_send")

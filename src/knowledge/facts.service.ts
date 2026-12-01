@@ -65,6 +65,17 @@ export function showFact(def: Pick<FactDefinition, "type">, v: unknown): string 
 }
 
 const dateOnly = (s: string) => new Date(`${s}T00:00:00Z`)
+
+type BrandDetails = { homeRevenueUsd: unknown; homeRevenueMaxUsd: unknown; revenueYear: number | null; asianMarketsLive: string[] }
+/** The brand fields a fact can follow (FactDefinition.brandField), and the fact value each gives. */
+const BRAND_FIELDS: Record<string, (keyof BrandDetails)[]> = { homeRevenueUsd: ["homeRevenueUsd", "homeRevenueMaxUsd"], revenueYear: ["revenueYear"], asianMarketsLive: ["asianMarketsLive"] }
+function brandValue(field: string | null, b: BrandDetails): CustomValues[string] | null {
+  if (field === "homeRevenueUsd" && b.homeRevenueUsd !== null && b.homeRevenueUsd !== undefined)
+    return b.homeRevenueMaxUsd !== null && b.homeRevenueMaxUsd !== undefined ? `${usdShort(Number(b.homeRevenueUsd))}–${usdShort(Number(b.homeRevenueMaxUsd)).replace("USD ", "")}` : Number(b.homeRevenueUsd)
+  if (field === "revenueYear" && b.revenueYear !== null) return b.revenueYear
+  if (field === "asianMarketsLive" && b.asianMarketsLive.length) return b.asianMarketsLive.map((c) => countryLabel(c)).join(", ")
+  return null
+}
 const iso = (d: Date | null | undefined) => (d ? d.toISOString().slice(0, 10) : null)
 
 @Injectable()
@@ -189,13 +200,7 @@ export class FactsService {
       rejectReason: f.rejectReason,
       supersededAt: f.supersededAt,
     })
-    const suggest = (d: FactDefinition) => {
-      if (d.brandField === "homeRevenueUsd" && brand.homeRevenueUsd !== null)
-        return brand.homeRevenueMaxUsd !== null ? `${usdShort(Number(brand.homeRevenueUsd))}–${usdShort(Number(brand.homeRevenueMaxUsd)).replace("USD ", "")}` : Number(brand.homeRevenueUsd)
-      if (d.brandField === "revenueYear" && brand.revenueYear !== null) return brand.revenueYear
-      if (d.brandField === "asianMarketsLive" && brand.asianMarketsLive.length) return brand.asianMarketsLive.map((c) => countryLabel(c)).join(", ")
-      return null
-    }
+    const suggest = (d: FactDefinition) => brandValue(d.brandField, brand)
     const groups = Object.keys(GROUP_LABELS)
       .map((code) => ({
         code,
@@ -374,6 +379,45 @@ export class FactsService {
           enteredByLabel: actorLabel(opts.me),
         },
       })
+      written++
+    }
+    if (written) await this.refresh(tx, brandId)
+    return written
+  }
+
+  /**
+   * A brand saved by hand: the facts that follow a brand field (home revenue, revenue year, Asian markets live) are
+   * entered from the brand's details, as "Brand details (<who>)", dated today. They are Entered and need verifying,
+   * like imported facts. A fact is written when the field changed in this save, or when the fact has no value yet;
+   * an unrelated edit never replaces a fact someone entered from other evidence. An empty field removes nothing.
+   * Runs inside the brand's transaction. Returns how many facts were written.
+   */
+  async fromBrandDetails(tx: Prisma.TransactionClient, brandId: string, before: BrandDetails | null, me: RequestUser, ip: string | null) {
+    const brand = await tx.brand.findUnique({ where: { id: brandId }, select: { name: true, homeRevenueUsd: true, homeRevenueMaxUsd: true, revenueYear: true, asianMarketsLive: true } })
+    if (!brand) return 0
+    const defs = await tx.factDefinition.findMany({ where: { active: true, brandField: { not: null } } })
+    if (!defs.length) return 0
+    const show = (v: unknown) => (v === null || v === undefined ? null : JSON.stringify(Array.isArray(v) ? v : String(v)))
+    const changed = (field: string) => !before || (BRAND_FIELDS[field] ?? []).some((f) => show(before[f]) !== show(brand[f]))
+    const today = await this.today()
+    const source = `Brand details (${me.name})`
+    let written = 0
+    for (const def of defs) {
+      const value = brandValue(def.brandField, brand)
+      if (value === null) continue
+      const cur = await tx.fact.findFirst({ where: { brandId, factKey: def.key, supersededAt: null } })
+      const empty = !cur || cur.status === "rejected"
+      if (!empty && !changed(def.brandField!)) continue
+      if (cur && cur.status !== "rejected" && JSON.stringify(cur.value) === JSON.stringify(value)) continue
+      if (!written) await this.lockBrand(tx, brandId)
+      if (cur) await tx.fact.update({ where: { id: cur.id }, data: { supersededAt: new Date() } })
+      await tx.fact.create({
+        data: { brandId, factKey: def.key, value: value as Prisma.InputJsonValue, source, evidenceDate: dateOnly(today), refreshDue: dateOnly(addDays(today, def.refreshDays)), origin: "brand", enteredById: me.id, enteredByLabel: actorLabel(me) },
+      })
+      await this.audit.record(
+        { actor: me, section: SECTION, action: `${brand.name}: entered ${def.label} from the brand's details`, entityType: "brand", entityId: brandId, before: cur ? `${def.label}: ${showFact(def, cur.value)} (${STATUS_LABELS[cur.status]})` : null, after: `${def.label}: ${showFact(def, value)}\nSource: ${source}\nEvidence date: ${today}`, ip },
+        tx,
+      )
       written++
     }
     if (written) await this.refresh(tx, brandId)

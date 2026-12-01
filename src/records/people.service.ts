@@ -5,7 +5,7 @@ import { AuditService } from "../audit/audit.service"
 import { badRequest, conflict, notFound } from "../common/errors"
 import type { RequestUser } from "../common/request-user"
 import { PrismaService } from "../prisma/prisma.service"
-import { archiveData, checkCountry, checkListCode, describe, listLabels, normaliseEmail, normaliseUrl, restoreData, showCountry } from "./records-common"
+import { archiveData, checkCountry, checkListCode, describe, emailOwner, listLabels, normaliseEmail, normaliseUrl, restoreData, showCountry } from "./records-common"
 import { CustomFieldsService, type CustomValues } from "./custom-fields.service"
 import { FieldRulesService } from "./field-rules.service"
 import type { ArchiveDto, CreatePersonDto, PersonFields, UpdatePersonDto } from "./records.dto"
@@ -56,8 +56,9 @@ export class PeopleService {
     if (dto.jobTitle !== undefined) data.jobTitle = dto.jobTitle
     if (dto.email !== undefined) {
       const email = normaliseEmail(dto.email)
-      if (email) {
-        const clash = await db.person.findFirst({ where: { email, archivedAt: null, ...(current ? { id: { not: current.id } } : {}) }, include: { organisation: true } })
+      // One live contact per email. A contact whose brands were all deleted (or whose organisation was) doesn't hold it.
+      if (email && email !== current?.email) {
+        const clash = await emailOwner(db, email, current?.id)
         if (clash) throw conflict(`${email} already belongs to ${nameOf(clash)} at ${clash.organisation.name}.`)
       }
       data.email = email
@@ -171,7 +172,7 @@ export class PeopleService {
       if (!p.archivedAt) return
       if (p.organisation.archivedAt) throw badRequest(`Restore the organisation ${p.organisation.name} first.`)
       if (p.email) {
-        const clash = await tx.person.findFirst({ where: { email: p.email, archivedAt: null } })
+        const clash = await emailOwner(tx, p.email, p.id)
         if (clash) throw conflict(`${p.email} now belongs to ${nameOf(clash)}. Change one of the emails first.`)
       }
       await tx.person.update({ where: { id }, data: restoreData(me) })

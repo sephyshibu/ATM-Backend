@@ -9,11 +9,13 @@ import type { RequestUser } from "../common/request-user"
 import { appConfig } from "../config"
 import { localDate, zonedToUtc } from "../jobs/clock"
 import { MailService } from "../mail/mail.service"
+import { JourneyService } from "../leads/journey.service"
 import { PrismaService } from "../prisma/prisma.service"
 import { calendarKeyConfigured, decryptSecret, encryptSecret, signState, verifyState } from "./crypto"
 import * as google from "./google-calendar"
 import type { BookDto, EventTypeDto, QuestionDto } from "./scheduling.dto"
 import { computeSlots } from "./slots"
+import { isStaleContact } from "../records/records-common"
 
 // Booking pages (Calendly-style), as in the Bizinnox CRM:
 //   - Each person can connect their own Google Calendar (only the Google account they sign in with). Its busy times
@@ -75,6 +77,7 @@ export class SchedulingService {
     private readonly prisma: PrismaService,
     private readonly audit: AuditService,
     private readonly mail: MailService,
+    private readonly journey: JourneyService,
   ) {}
 
   // ================================================================ Calendar connection
@@ -459,7 +462,10 @@ export class SchedulingService {
     if (!(await this.stillOpen(et, start))) throw conflict("That time is no longer available. Please pick another.")
 
     // Match the booker to a person in the CRM (and their brand) by email.
-    const person = await this.prisma.person.findFirst({ where: { email, archivedAt: null }, select: { id: true, brands: { where: { removedAt: null }, orderBy: [{ isPrimary: "desc" }, { addedAt: "asc" }], select: { brandId: true } } } })
+    // The live contact with this email; one whose brands were all deleted only if there's nobody else.
+    const candidates = await this.prisma.person.findMany({ where: { email, archivedAt: null }, orderBy: { createdAt: "desc" }, select: { id: true, organisation: { select: { archivedAt: true } }, brands: { where: { removedAt: null }, orderBy: [{ isPrimary: "desc" }, { addedAt: "asc" }], select: { brandId: true, brand: { select: { archivedAt: true } } } } } })
+    const live = candidates.find((p) => !isStaleContact(p)) ?? candidates[0] ?? null
+    const person = live ? { id: live.id, brands: live.brands.filter((b) => !b.brand.archivedAt) } : null
 
     const booking = await this.prisma.$transaction(async (tx) => {
       // One booking at a time per host, so two people can't take the same time.
@@ -489,8 +495,35 @@ export class SchedulingService {
       return b
     })
 
+    await this.bookedOnJourney(booking.brandId, booking.id, `${name} booked ${et.name}`)
     const meetingUrl = await this.afterBooking(et, booking, answers, questions)
     return { ok: true, startsAt: booking.startsAt, endsAt: booking.endsAt, meetingUrl, manageUrl: `${appConfig().frontendUrl}/booking/${booking.manageToken}` }
+  }
+
+  /**
+   * A booking from a matched brand moves its Warm lead to Hot ("Call booked"), which also stops the booking reminder
+   * in lemlist. Once per booking (keyed by its id). A lead anywhere else is left alone; the booking stands either way.
+   */
+  private async bookedOnJourney(brandId: string | null, bookingId: string, note: string) {
+    if (!brandId) return
+    const lead = await this.prisma.lead.findFirst({ where: { brandId, closedAt: null, stage: "warm", lane: null }, select: { id: true } })
+    if (!lead) return
+    await this.journey.event(lead.id, { type: "booking_created", eventKey: `booking:${bookingId}`, note }, null, null).catch(() => undefined)
+  }
+
+  /**
+   * A cancelled booking takes its lead back from Hot to Warm ("Booking cancelled"), but only when this booking is what
+   * moved it to Hot, the lead is still at Hot, and the brand has no other upcoming booking. Once per booking.
+   */
+  private async cancelledOnJourney(b: Booking, note: string) {
+    if (!b.brandId) return
+    const moved = await this.prisma.leadMove.findUnique({ where: { eventKey: `booking:${b.id}` }, select: { leadId: true } })
+    if (!moved) return
+    const lead = await this.prisma.lead.findFirst({ where: { id: moved.leadId, closedAt: null, stage: "hot", lane: null }, select: { id: true } })
+    if (!lead) return
+    const other = await this.prisma.booking.findFirst({ where: { brandId: b.brandId, id: { not: b.id }, status: "confirmed", endsAt: { gte: new Date() } }, select: { id: true } })
+    if (other) return
+    await this.journey.event(lead.id, { type: "booking_cancelled", eventKey: `booking-cancelled:${b.id}`, note }, null, null).catch(() => undefined)
   }
 
   /** Puts the meeting on the host's calendar (with Meet), then emails the booker and the host. Never undoes the booking. */
@@ -636,6 +669,7 @@ ${answersText ? `<p style="color:#475467;white-space:pre-wrap">${escape(answersT
       await tx.booking.update({ where: { id: b.id }, data: { status: "cancelled", cancelledAt: new Date(), cancelledBy: by, cancelReason: why } })
       await this.audit.record({ actor: me ?? { label: `Booking page (${b.inviteeName} <${b.inviteeEmail}>)` }, section: SECTION, action: `Cancelled ${b.eventType.name} with ${b.inviteeName}`, entityType: "booking", entityId: b.id, before: whenText(b.startsAt, b.eventType.timezone), reason: why, ip }, tx)
     })
+    await this.cancelledOnJourney(b, `${me ? me.name : b.inviteeName} cancelled ${b.eventType.name}${why ? `: ${why}` : ""}`)
     try {
       const t = b.externalEventId ? await this.hostToken(b.hostUserId) : null
       if (t && b.externalEventId) await google.deleteEvent(t, b.externalEventId)

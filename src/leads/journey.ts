@@ -77,7 +77,7 @@ export const MOVES: MoveDef[] = [
   { key: "back_to_register", label: "Back to Register", help: "Take it out of Target before it is sent.", permission: "leads.move_target", from: at("target"), to: () => ({ stage: "register", lane: null }) },
 
   // Contacted: one click for each reply's outcome (the reply itself only sets "Reply received")
-  { key: "reply_interested", label: "Reply: Interested", help: "Moves to Warm; the booking email goes out (once outreach is connected).", permission: "outreach.handle_replies", from: at("contacted"), to: () => ({ stage: "warm", lane: null }), clear: ["reply_received"] },
+  { key: "reply_interested", label: "Reply: Interested", help: "Moves to Warm; the booking email goes out through lemlist (Settings → Outreach).", permission: "outreach.handle_replies", from: at("contacted"), to: () => ({ stage: "warm", lane: null }), clear: ["reply_received"] },
   { key: "reply_not_now", label: "Reply: Not now", help: "To Nurture until the date they gave.", permission: "outreach.handle_replies", from: at("contacted"), to: (p) => ({ ...p, lane: "nurture" }), untilRequired: true, clear: ["reply_received"] },
   { key: "reply_not_interested", label: "Reply: Not interested", help: "Disqualified, with a reason.", permission: "outreach.handle_replies", from: at("contacted"), to: (p) => ({ ...p, lane: "disqualified" }), reasonList: "disqualify_reason", clear: ["reply_received"], ends: true },
   { key: "reply_wrong_person", label: "Reply: Wrong person", help: "Stays Contacted; add the right contact.", permission: "outreach.handle_replies", from: (p) => at("contacted")(p), to: (p) => p, clear: ["reply_received"] },
@@ -124,6 +124,9 @@ export const EVENTS: EventDef[] = [
   { type: "reply_received", label: "Reply received", from: at("contacted"), to: (p) => p, set: ["reply_received"] },
   { type: "unsubscribed", label: "Unsubscribed", from: (p) => !isClosed(p), to: (p) => ({ ...p, lane: "suppressed" }) },
   { type: "bounced", label: "Email bounced", from: (p) => !isClosed(p), to: (p) => ({ ...p, lane: "suppressed" }) },
+  // Marked in lemlist (Interested / Not interested on a reply): the same outcome as the Reply buttons, done by lemlist.
+  { type: "marked_interested", label: "Marked interested in lemlist", from: at("contacted"), to: () => ({ stage: "warm", lane: null }), clear: ["reply_received"] },
+  { type: "marked_not_interested", label: "Marked not interested in lemlist", from: (p) => at("contacted")(p) || at("warm")(p), to: (p) => ({ ...p, lane: "disqualified" }), clear: ["reply_received"] },
   { type: "sequence_finished", label: "Sequence finished, no reply", from: at("contacted"), to: (p) => ({ ...p, lane: "rested" }) },
   { type: "booking_created", label: "Call booked", from: at("warm"), to: () => ({ stage: "hot", lane: null }), signerCheck: true },
   { type: "booking_cancelled", label: "Booking cancelled", from: at("hot"), to: () => ({ stage: "warm", lane: null }), clear: ["no_signer"] },

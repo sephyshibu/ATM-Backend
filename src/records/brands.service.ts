@@ -7,10 +7,11 @@ import type { RequestUser } from "../common/request-user"
 import { PrismaService } from "../prisma/prisma.service"
 import { OrganisationsService } from "./organisations.service"
 import { ProductsService } from "./products.service"
-import { archiveData, checkCategory, checkCountries, checkCountry, checkListCode, describe, listLabels, normaliseDomain, normaliseUrl, restoreData, showCountries, showCountry, showUsd } from "./records-common"
+import { archiveData, emailOwner, checkCategory, checkCountries, checkCountry, checkListCode, describe, listLabels, normaliseDomain, normaliseUrl, restoreData, showCountries, showCountry, showUsd } from "./records-common"
 import type { ArchiveDto, BrandFields, CreateBrandDto, LinkPersonDto, UpdateBrandDto } from "./records.dto"
 import { CustomFieldsService, type CustomValues } from "./custom-fields.service"
 import { FieldRulesService } from "./field-rules.service"
+import { FactsService } from "../knowledge/facts.service"
 import { GatesService } from "../leads/gates.service"
 import { JourneyService } from "../leads/journey.service"
 import { TagsService } from "./tags.service"
@@ -38,6 +39,7 @@ export class BrandsService {
     private readonly journey: JourneyService,
     private readonly gates: GatesService,
     private readonly fieldRules: FieldRulesService,
+    private readonly facts: FactsService,
   ) {}
 
   async list(archived: boolean) {
@@ -240,6 +242,8 @@ export class BrandsService {
       // Every new brand starts its journey at Register, like an imported one (not for excluded organisations).
       const org = await tx.organisation.findUnique({ where: { id: b.organisationId }, select: { excluded: true } })
       if (!org?.excluded) await this.journey.openIn(tx, b.id, {}, me, ip)
+      // Home revenue, revenue year and Asian markets live go into the knowledge base too (Entered, to be verified).
+      await this.facts.fromBrandDetails(tx, b.id, null, me, ip)
       return b.id
     })
     return this.get(id)
@@ -259,11 +263,14 @@ export class BrandsService {
         data.organisationId = dto.organisationId
       }
       const d = TagsService.merge(await this.changes(b, data as Partial<Brand>, tx), await this.tags.set(tx, "brand", id, dto.tagCodes, me))
-      if (!d.changed) return
-      await tx.brand.update({ where: { id }, data: { ...data, updatedById: me.id } })
-      await this.audit.record({ actor: me, section: SECTION, action: `Changed the brand ${(data.name as string) ?? b.name}`, entityType: "brand", entityId: id, before: d.before, after: d.after, ip }, tx)
-      // Gates 01–03 that nobody has set by hand follow the brand's details (category, revenue, lane).
-      await this.gates.syncBrand(tx, id)
+      if (d.changed) {
+        await tx.brand.update({ where: { id }, data: { ...data, updatedById: me.id } })
+        await this.audit.record({ actor: me, section: SECTION, action: `Changed the brand ${(data.name as string) ?? b.name}`, entityType: "brand", entityId: id, before: d.before, after: d.after, ip }, tx)
+        // Gates 01–03 that nobody has set by hand follow the brand's details (category, revenue, lane).
+        await this.gates.syncBrand(tx, id)
+      }
+      // The facts that follow a brand field: entered when the field changed, or when the fact is still empty.
+      await this.facts.fromBrandDetails(tx, id, b, me, ip)
     })
     return this.get(id)
   }
@@ -288,6 +295,12 @@ export class BrandsService {
       if (b.organisation.archivedAt) throw badRequest(`Restore the organisation ${b.organisation.name} first.`)
       const clash = b.domain ? await tx.brand.findFirst({ where: { domain: b.domain, archivedAt: null } }) : null
       if (clash) throw conflict(`${clash.name} now uses ${b.domain}. Archive or change one of them first.`)
+      // Its contacts get their emails back: refused if someone else was added with one of them meanwhile.
+      const people = await tx.brandPerson.findMany({ where: { brandId: id, removedAt: null, person: { archivedAt: null, email: { not: null } } }, select: { person: { select: { id: true, email: true, firstName: true, lastName: true } } } })
+      for (const { person } of people) {
+        const owner = await emailOwner(tx, person.email!, person.id)
+        if (owner) throw conflict(`${person.email} (${`${person.firstName} ${person.lastName}`.trim()} on this brand) now belongs to ${`${owner.firstName} ${owner.lastName}`.trim()} at ${owner.organisation.name}. Change one of the emails first.`)
+      }
       await tx.brand.update({ where: { id }, data: restoreData(me) })
       await this.audit.record({ actor: me, section: SECTION, action: `Restored the brand ${b.name}`, entityType: "brand", entityId: id, before: "Archived", after: "Active", ip }, tx)
     })

@@ -16,7 +16,7 @@ import { PrismaService } from "../prisma/prisma.service"
 import { coerceValue, type CustomEntity, type CustomValues, parseDate, splitList } from "./custom-fields.service"
 import { FieldRulesService } from "./field-rules.service"
 import { isUnknownText, matchChoice, parseNumberOrRange, parseRevenue, parseYear, splitNameTitle, splitPlaces, usdShort } from "./lenient"
-import { normaliseDomain, normaliseUrl } from "./records-common"
+import { contactInclude, emailOwner, isStaleContact, normaliseDomain, normaliseUrl } from "./records-common"
 import type { ImportDto, ImportRow, SaveMappingDto } from "./records.dto"
 import { TagsService } from "./tags.service"
 
@@ -358,7 +358,7 @@ export class ImportService {
       brandEntity
         ? db.brand.findMany({ include: { organisation: { select: { id: true, name: true, excluded: true } }, people: { where: { removedAt: null }, select: { personId: true, isPrimary: true } }, leads: { select: { id: true, closedAt: true } } } })
         : Promise.resolve([] as ExistingBrand[]),
-      brandEntity ? db.person.findMany({ where: { archivedAt: null, email: { not: null } }, select: { id: true, email: true, firstName: true, lastName: true, organisationId: true, organisation: { select: { name: true } } } }) : Promise.resolve([]),
+      brandEntity ? db.person.findMany({ where: { archivedAt: null, email: { not: null } }, include: contactInclude }).then((rows) => rows.filter((p) => !isStaleContact(p))) : Promise.resolve([]),
       brandEntity ? db.gateDefinition.findMany({ where: { active: true }, select: { code: true, name: true } }) : Promise.resolve([]),
       brandEntity ? db.factDefinition.findMany({ where: { active: true } }) : Promise.resolve([] as FactDefinition[]),
     ])
@@ -1009,10 +1009,10 @@ export class ImportService {
           for (const c of p.contacts) {
             let personId = c.existingId
             if (personId) {
-              const again = await tx.person.findFirst({ where: { email: c.data.email!, archivedAt: null } })
+              const again = await emailOwner(tx, c.data.email!)
               if (!again || again.organisationId !== organisationId) throw new Error(`Row ${p.row}: ${c.data.email} changed in Records during the import. Check the file again.`)
             } else {
-              const dupe = c.data.email ? await tx.person.findFirst({ where: { email: c.data.email, archivedAt: null } }) : null
+              const dupe = c.data.email ? await emailOwner(tx, c.data.email) : null
               if (dupe && dupe.organisationId !== organisationId) throw new Error(`Row ${p.row}: ${c.data.email} belongs to someone at another organisation.`)
               if (dupe) personId = dupe.id
               else {
