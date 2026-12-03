@@ -580,6 +580,10 @@ model Lead {
   /// Set when the journey ends (SQL, disqualified, not pursued, suppressed).
   closedAt       DateTime? @map("closed_at")
   importBatchId  String?   @map("import_batch_id") @db.Uuid
+  /// The pipeline it runs in, chosen when it moves to Target (empty at Register).
+  pipelineId     String?   @map("pipeline_id") @db.Uuid
+  /// The pipeline stage it is at: the stage of its type, or a custom step inside that part of the pipeline.
+  pipelineStageId String?  @map("pipeline_stage_id") @db.Uuid
   createdAt      DateTime  @default(now()) @map("created_at")
   createdById    String?   @map("created_by_id") @db.Uuid
   updatedAt      DateTime  @updatedAt @map("updated_at")
@@ -587,6 +591,7 @@ model Lead {
   brand Brand      @relation(fields: [brandId], references: [id])
   moves LeadMove[]
 
+  @@index([pipelineId])
   @@index([brandId])
   @@index([stage, lane])
   @@map("lead")
@@ -605,6 +610,9 @@ model LeadMove {
   fromLane     String?   @map("from_lane")
   fromUntil    DateTime? @map("from_until") @db.Date
   fromFlags    String[]  @default([]) @map("from_flags")
+  /// The pipeline stage's own name before and after (e.g. "Email Sequence Step"), when the lead was in a pipeline.
+  fromStep     String?   @map("from_step")
+  toStep       String?   @map("to_step")
   toStage      String    @map("to_stage")
   toLane       String?   @map("to_lane")
   toUntil      DateTime? @map("to_until") @db.Date
@@ -1016,6 +1024,8 @@ model EventType {
   timezone          String    @default("Asia/Kolkata")
   /// The booking form: [{ id, label, type, required, options? }]. Name and email are always asked.
   questions         Json      @default("[]")
+  /// Other CRM users whose Google calendars must also be free ("all must be free"); they're invited to each booking.
+  coHostIds         String[]  @default([]) @map("co_host_ids") @db.Uuid
   active            Boolean   @default(true)
   createdAt         DateTime  @default(now()) @map("created_at")
   updatedAt         DateTime  @updatedAt @map("updated_at")
@@ -1094,7 +1104,9 @@ model IntegrationState {
 /// {{atm_body_N}}: each lead carries its own wording as custom variables.
 model LemlistCampaign {
   id                String    @id @default(uuid()) @db.Uuid
-  templateVersionId String    @unique @map("template_version_id") @db.Uuid
+  templateVersionId String    @map("template_version_id") @db.Uuid
+  /// "" for the outreach sequence; for booking emails the stage's reminder rule, e.g. "r2w3" (2 reminders, 3 days apart).
+  variant           String    @default("")
   lemlistCampaignId String    @unique @map("lemlist_campaign_id")
   sequenceId        String?   @map("sequence_id")
   name              String
@@ -1104,7 +1116,65 @@ model LemlistCampaign {
   createdAt         DateTime  @default(now()) @map("created_at")
   updatedAt         DateTime  @updatedAt @map("updated_at")
 
+  @@unique([templateVersionId, variant])
   @@map("lemlist_campaign")
+}
+
+/// A lead pipeline built from stage building blocks (Settings → Pipelines). Edited while draft; locked once live
+/// (duplicate it to change it); inactive = not offered at Target any more. Deleting archives it.
+model Pipeline {
+  id          String    @id @default(uuid()) @db.Uuid
+  name        String
+  description String?
+  /// draft | live | inactive
+  status      String    @default("draft")
+  /// Offered first when a lead moves to Target. One at a time.
+  isDefault   Boolean   @default(false) @map("is_default")
+  publishedAt DateTime? @map("published_at")
+  archivedAt  DateTime? @map("archived_at")
+  createdById String?   @map("created_by_id") @db.Uuid
+  createdAt   DateTime  @default(now()) @map("created_at")
+  updatedAt   DateTime  @updatedAt @map("updated_at")
+
+  stages PipelineStage[]
+
+  @@map("pipeline")
+}
+
+/// One stage of a pipeline. `type` is the building block the journey understands (register, target, contacted,
+/// warm, hot, sql) or "custom" (a manual step after Target). `actions` = what happens when a lead enters it.
+model PipelineStage {
+  id          String    @id @default(uuid()) @db.Uuid
+  pipelineId  String    @map("pipeline_id") @db.Uuid
+  type        String
+  name        String
+  description String?
+  position    Int
+  /// [{type:"email_sequence", template:"matrix"|<template id>} | {type:"booking_emails", template, reminders, waitDays} | {type:"checklist", items:[…]}]
+  actions     Json      @default("[]")
+  removedAt   DateTime? @map("removed_at")
+  createdAt   DateTime  @default(now()) @map("created_at")
+  updatedAt   DateTime  @updatedAt @map("updated_at")
+
+  pipeline Pipeline @relation(fields: [pipelineId], references: [id])
+
+  @@index([pipelineId])
+  @@map("pipeline_stage")
+}
+
+/// A ticked checklist item on a lead's stage (checklist action). Unticking sets undoneAt; rows are kept.
+model LeadChecklistTick {
+  id          String    @id @default(uuid()) @db.Uuid
+  leadId      String    @map("lead_id") @db.Uuid
+  stageId     String    @map("stage_id") @db.Uuid
+  item        String
+  doneAt      DateTime  @default(now()) @map("done_at")
+  doneById    String?   @map("done_by_id") @db.Uuid
+  doneByLabel String    @map("done_by_label")
+  undoneAt    DateTime? @map("undone_at")
+
+  @@index([leadId, stageId])
+  @@map("lead_checklist_tick")
 }
 
 /// One lead sent to lemlist, once per kind. (leadId, kind) is unique: a retry reuses this row and never makes a second lemlist lead.
@@ -1114,6 +1184,8 @@ model OutreachSend {
   leadId            String    @map("lead_id") @db.Uuid
   /// sequence (the outreach emails) | booking (the booking email and its reminder, after an Interested reply)
   kind              String    @default("sequence")
+  /// Booking emails: the stage's reminder rule ("r2w3"); "" = the template's own steps.
+  variant           String    @default("")
   brandId           String    @map("brand_id") @db.Uuid
   personId          String?   @map("person_id") @db.Uuid
   email             String
@@ -1162,4 +1234,85 @@ model LemlistEvent {
   @@index([brandId, receivedAt])
   @@index([status])
   @@map("lemlist_event")
+}
+
+/// A form built in Settings → Forms. "inbound": a public enquiry form (website); each answer waits in Enquiries for
+/// triage. "stage": a form or assessment sent to a lead's contact by a pipeline stage (or by hand), with a score.
+model Form {
+  id          String    @id @default(uuid()) @db.Uuid
+  name        String
+  /// The public address: /f/<slug>.
+  slug        String    @unique
+  /// inbound | stage
+  purpose     String
+  /// draft | live | inactive
+  status      String    @default("draft")
+  /// [{key, label, type, required, help?, maps?, options?:[{label, points?}], points?}]
+  fields      Json      @default("[]")
+  intro       String?
+  thankYou    String?   @map("thank_you")
+  /// Stage forms: the email that carries the link ({{firstName}}, {{brandName}}, {{link}}).
+  inviteSubject String? @map("invite_subject")
+  inviteMessage String? @map("invite_message")
+  /// Inbound: the pipeline accepted enquiries join (the default when empty).
+  pipelineId  String?   @map("pipeline_id") @db.Uuid
+  publishedAt DateTime? @map("published_at")
+  archivedAt  DateTime? @map("archived_at")
+  createdById String?   @map("created_by_id") @db.Uuid
+  createdAt   DateTime  @default(now()) @map("created_at")
+  updatedAt   DateTime  @updatedAt @map("updated_at")
+
+  submissions FormSubmission[]
+
+  @@map("form")
+}
+
+/// One answer to a form. Inbound: new → accepted (a brand, contact and lead at Warm) or declined (with a triage
+/// outcome). Stage form: answered, tied to the lead it was sent for.
+model FormSubmission {
+  id          String    @id @default(uuid()) @db.Uuid
+  formId      String    @map("form_id") @db.Uuid
+  /// The form's fields as they were when answered, so later edits don't change old answers.
+  fieldsSnapshot Json   @map("fields_snapshot")
+  answers     Json
+  score       Int?
+  maxScore    Int?      @map("max_score")
+  /// new | accepted | declined | answered
+  status      String
+  /// prospective | partner | not_relevant (declined) · fit (accepted)
+  triageCode  String?   @map("triage_code")
+  triageNote  String?   @map("triage_note")
+  triagedAt   DateTime? @map("triaged_at")
+  triagedById String?   @map("triaged_by_id") @db.Uuid
+  triagedByLabel String? @map("triaged_by_label")
+  inviteId    String?   @map("invite_id") @db.Uuid
+  leadId      String?   @map("lead_id") @db.Uuid
+  brandId     String?   @map("brand_id") @db.Uuid
+  personId    String?   @map("person_id") @db.Uuid
+  ip          String?
+  createdAt   DateTime  @default(now()) @map("created_at")
+
+  form Form @relation(fields: [formId], references: [id])
+
+  @@index([formId, status])
+  @@index([leadId])
+  @@map("form_submission")
+}
+
+/// A stage form sent to a lead's contact: the personal link's token, and whether it was answered.
+model FormInvite {
+  id          String    @id @default(uuid()) @db.Uuid
+  formId      String    @map("form_id") @db.Uuid
+  leadId      String    @map("lead_id") @db.Uuid
+  stageId     String?   @map("stage_id") @db.Uuid
+  token       String    @unique
+  email       String
+  sentAt      DateTime? @map("sent_at")
+  answeredAt  DateTime? @map("answered_at")
+  sentById    String?   @map("sent_by_id") @db.Uuid
+  sentByLabel String    @map("sent_by_label")
+  createdAt   DateTime  @default(now()) @map("created_at")
+
+  @@index([leadId])
+  @@map("form_invite")
 }

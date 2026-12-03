@@ -322,6 +322,12 @@ export class TemplatesService {
   // ---------------------------------------------------------------- What a brand gets
 
   /** The template a brand gets for a kind, with the reason; null when no rule fits. */
+  /** A template picked by id (a pipeline stage's choice), with its approved version. */
+  private async named(templateId: string, kind: TemplateKind) {
+    const t = await this.prisma.emailTemplate.findFirst({ where: { id: templateId, kind, archivedAt: null }, include: { versions: { where: { status: "approved" } } } })
+    return { template: t, version: t?.versions[0] ?? null, matchedBy: "the pipeline stage", tried: [] as string[] }
+  }
+
   private async resolve(db: Db, brand: { categoryCode: string | null; subCategoryCode: string | null; routingCode: string | null }, kind: TemplateKind) {
     const rules = await db.templateRule.findMany({
       where: { kind, removedAt: null },
@@ -451,11 +457,13 @@ export class TemplatesService {
    * What goes to lemlist for a brand: its outreach template's approved version, every email filled in, and the
    * contact. Refused (with the reasons) when no template fits, a merge field is empty, or there's no contact email.
    */
-  async forPush(brandId: string, kind: TemplateKind = "sequence") {
+  /** `templateId`: a pipeline stage that names its template; otherwise the template matrix picks it. */
+  async forPush(brandId: string, kind: TemplateKind = "sequence", templateId?: string | null) {
     const v = await this.valuesFor(this.prisma, brandId)
-    const r = await this.resolve(this.prisma, v.brand, kind)
+    const r = templateId ? await this.named(templateId, kind) : await this.resolve(this.prisma, v.brand, kind)
     const problems: string[] = []
-    if (!r.template || !r.version) problems.push(`No ${kind === "booking" ? "booking" : "outreach"} template fits this brand (Settings → Template matrix).`)
+    if (!r.template || !r.version)
+      problems.push(templateId ? `The pipeline stage's ${kind === "booking" ? "booking" : "outreach"} template has no approved version (Settings → Email templates).` : `No ${kind === "booking" ? "booking" : "outreach"} template fits this brand (Settings → Template matrix).`)
     if (!v.contact) problems.push("The brand has no contact.")
     else if (!v.contact.email) problems.push(`${v.contact.name} has no email.`)
     if (!r.template || !r.version || problems.length) return { ok: false as const, problems }

@@ -1,5 +1,5 @@
 import { Transform, Type } from "class-transformer"
-import { ArrayMaxSize, IsArray, IsBoolean, IsEmail, IsIn, IsInt, IsObject, IsOptional, IsString, Max, MaxLength, Min, MinLength, ValidateNested } from "class-validator"
+import { ArrayMaxSize, IsArray, IsBoolean, IsEmail, IsIn, IsInt, IsObject, IsOptional, IsString, IsUUID, Max, MaxLength, Min, MinLength, ValidateNested } from "class-validator"
 
 const trim = ({ value }: { value: unknown }) => (typeof value === "string" ? value.trim() : value)
 
@@ -38,6 +38,8 @@ export class EventTypeDto {
   @IsArray() @ArrayMaxSize(30) @ValidateNested({ each: true }) @Type(() => QuestionDto) questions!: QuestionDto[]
   @IsArray() @ArrayMaxSize(70) @ValidateNested({ each: true }) @Type(() => WindowDto) availability!: WindowDto[]
   @IsOptional() @IsBoolean() active?: boolean
+  /** Other people whose calendars must be free too; each needs a connected Google Calendar. */
+  @IsOptional() @IsArray() @ArrayMaxSize(5) @IsUUID("all", { each: true }) coHostIds?: string[]
 }
 
 /** A booking from the public page. `answers` holds the form, keyed by question id. */

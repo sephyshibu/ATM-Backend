@@ -7,7 +7,7 @@ import type { RequestUser } from "../common/request-user"
 import { PrismaService } from "../prisma/prisma.service"
 import { OrganisationsService } from "./organisations.service"
 import { ProductsService } from "./products.service"
-import { archiveData, emailOwner, checkCategory, checkCountries, checkCountry, checkListCode, describe, listLabels, normaliseDomain, normaliseUrl, restoreData, showCountries, showCountry, showUsd } from "./records-common"
+import { archiveData, emailOwner, oneBrandMessage, otherBrandOf, checkCategory, checkCountries, checkCountry, checkListCode, describe, listLabels, normaliseDomain, normaliseUrl, restoreData, showCountries, showCountry, showUsd } from "./records-common"
 import type { ArchiveDto, BrandFields, CreateBrandDto, LinkPersonDto, UpdateBrandDto } from "./records.dto"
 import { CustomFieldsService, type CustomValues } from "./custom-fields.service"
 import { FieldRulesService } from "./field-rules.service"
@@ -298,6 +298,8 @@ export class BrandsService {
       // Its contacts get their emails back: refused if someone else was added with one of them meanwhile.
       const people = await tx.brandPerson.findMany({ where: { brandId: id, removedAt: null, person: { archivedAt: null, email: { not: null } } }, select: { person: { select: { id: true, email: true, firstName: true, lastName: true } } } })
       for (const { person } of people) {
+        const elsewhere = await otherBrandOf(tx, person.id, id)
+        if (elsewhere) throw conflict(oneBrandMessage(elsewhere))
         const owner = await emailOwner(tx, person.email!, person.id)
         if (owner) throw conflict(`${person.email} (${`${person.firstName} ${person.lastName}`.trim()} on this brand) now belongs to ${`${owner.firstName} ${owner.lastName}`.trim()} at ${owner.organisation.name}. Change one of the emails first.`)
       }
@@ -322,6 +324,8 @@ export class BrandsService {
         if (existing.isPrimary === primary) return
         await tx.brandPerson.update({ where: { id: existing.id }, data: { isPrimary: primary } })
       } else {
+        const elsewhere = await otherBrandOf(tx, p.id, brandId)
+        if (elsewhere) throw conflict(oneBrandMessage(elsewhere))
         await tx.brandPerson.create({ data: { brandId, personId: p.id, isPrimary: primary, addedById: me.id } })
       }
       await this.audit.record(

@@ -19,6 +19,8 @@ import { OutreachModule } from "./outreach/outreach.module"
 import { SchedulingModule } from "./scheduling/scheduling.module"
 import { SettingsModule } from "./settings/settings.module"
 import { TemplatesModule } from "./templates/templates.module"
+import { PipelinesModule } from "./pipelines/pipelines.module"
+import { FormsModule } from "./forms/forms.module"
 import { UsersModule } from "./users/users.module"
 
 @Module({
@@ -37,6 +39,8 @@ import { UsersModule } from "./users/users.module"
     RecordsModule,
     LeadsModule,
     TemplatesModule,
+    PipelinesModule,
+    FormsModule,
     SchedulingModule,
     OutreachModule,
   ],

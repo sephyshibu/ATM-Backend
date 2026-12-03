@@ -135,6 +135,20 @@ export const isStaleContact = (p: { organisation: { archivedAt: Date | null }; b
 
 export const contactInclude = { organisation: true, brands: { where: { removedAt: null }, select: { brand: { select: { archivedAt: true } } } } } as const
 
+/**
+ * One email, one brand: the other live brand a contact with an email is already on (not `brandId`), or null.
+ * Contacts without an email may be on several brands.
+ */
+export async function otherBrandOf(db: Db, personId: string, brandId: string) {
+  const p = await db.person.findUnique({ where: { id: personId }, select: { email: true } })
+  if (!p?.email) return null
+  const link = await db.brandPerson.findFirst({ where: { personId, removedAt: null, brandId: { not: brandId }, brand: { archivedAt: null } }, select: { brand: { select: { id: true, name: true } } } })
+  return link ? { ...link.brand, email: p.email } : null
+}
+
+/** The message when a contact's email is already on another brand. */
+export const oneBrandMessage = (o: { email: string; name: string }) => `${o.email} is already on ${o.name}. One email can only be on one brand: unlink it there first, or use a different email.`
+
 /** The live contact that holds an email (one per email), or null. Stale contacts (see above) don't count. */
 export async function emailOwner(db: Db, email: string, exceptId?: string) {
   const rows = await db.person.findMany({ where: { email, archivedAt: null, ...(exceptId ? { id: { not: exceptId } } : {}) }, include: contactInclude, orderBy: { createdAt: "desc" } })

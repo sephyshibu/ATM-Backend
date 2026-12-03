@@ -8,6 +8,8 @@ import { badRequest, conflict, forbidden, notFound } from "../common/errors"
 import { actorLabel, type RequestUser } from "../common/request-user"
 import { FactsService } from "../knowledge/facts.service"
 import { JobQueue } from "../jobs/job-queue.service"
+import { PipelinesService } from "../pipelines/pipelines.service"
+import type { StageAction } from "../pipelines/pipeline-rules"
 import { PrismaService } from "../prisma/prisma.service"
 import { GatesService, type GateValue } from "./gates.service"
 import { EVENTS, FLAG_LABELS, isClosed, LANE_LABELS, LANES, moveLabel, MOVES, type Lane, type MoveDef, type Pos, posLabel, STAGE_LABELS, STAGES, type Stage } from "./journey"
@@ -18,6 +20,10 @@ import type { EventDto, MoveDto, OpenLeadDto, OverrideDto, UndoDto } from "./lea
 // undone (newest first) by people with "Undo automatic moves"; anything else can be forced with "Override".
 
 const SECTION = "Leads"
+/** A move to a later core stage (Register → Target → … → SQL), with no side lane. */
+const isForward = (from: Pos, to: Pos) => !to.lane && STAGES.indexOf(to.stage) > STAGES.indexOf(from.stage)
+/** The move key for "Next step" (a custom step of the lead's pipeline). */
+const PIPELINE_NEXT = "pipeline_next"
 /** "Send automatically" waits this long after a lead reaches Target, so a move made by mistake can be taken back. */
 const AUTO_SEND_GRACE_MS = 5 * 60_000
 type Db = Prisma.TransactionClient
@@ -43,6 +49,7 @@ export class JourneyService {
     private readonly gates: GatesService,
     private readonly facts: FactsService,
     private readonly queue: JobQueue,
+    private readonly pipelines: PipelinesService,
   ) {}
 
   // ---------------------------------------------------------------- Reading
@@ -55,7 +62,11 @@ export class JourneyService {
     })
     const people = await this.prisma.person.findMany({ where: { id: { in: leads.map((l) => l.personId).filter((x): x is string => !!x) } }, select: { id: true, firstName: true, lastName: true, email: true, emailStatus: true } })
     const recs = await this.gates.recommendMany(leads.map((l) => l.id))
-    return leads.map(({ moves, ...l }) => ({ ...this.view(l), person: people.find((p) => p.id === l.personId) ?? null, lastMove: moves[0] ? this.moveView(moves[0]) : null, recommendation: recs.get(l.id) ?? null }))
+    const stages = await this.prisma.pipelineStage.findMany({ where: { id: { in: leads.map((l) => l.pipelineStageId).filter((x): x is string => !!x) } }, select: { id: true, name: true, type: true, pipeline: { select: { id: true, name: true } } } })
+    return leads.map(({ moves, ...l }) => {
+      const st = stages.find((s) => s.id === l.pipelineStageId)
+      return { ...this.view(l), pipelineName: st?.pipeline.name ?? null, stageName: st?.name ?? null, stageType: st?.type ?? null, person: people.find((p) => p.id === l.personId) ?? null, lastMove: moves[0] ? this.moveView(moves[0]) : null, recommendation: recs.get(l.id) ?? null }
+    })
   }
 
   /** A brand's leads, newest first, each with its moves and the moves this person can make now. */
@@ -74,13 +85,19 @@ export class JourneyService {
     const p = pos(l)
     const person = l.personId ? await this.prisma.person.findUnique({ where: { id: l.personId }, select: { id: true, firstName: true, lastName: true, email: true, emailStatus: true, linkedinUrl: true, buyingRoleCode: true } }) : null
     const lastUndoable = l.moves.find((m) => !m.undoneAt && m.kind !== "undo")
-    const moves = MOVES.filter((m) => m.from(p))
+    // The reply buttons only once a reply has come in (needsFlag).
+    const moves = MOVES.filter((m) => m.from(p) && (!m.needsFlag || l.flags.includes(m.needsFlag)) && !(m.hiddenWithFlag && l.flags.includes(m.hiddenWithFlag)))
     const targetCheck = moves.some((m) => m.check === "target_ready") ? await this.targetReady(this.prisma, l) : null
     await this.gates.ensure(this.prisma, l.id)
     const recs = await this.gates.recommendations(this.prisma, l.id)
+    const pipeline = await this.pipelineView(l)
+    const stageMissing = !l.lane && !isClosed(l) ? await this.missing(this.prisma, l) : []
+    // Where an Interested reply goes in this lead's pipeline (a step after Contacted, or Warm), for the button.
+    const interestedTo = moves.some((m) => m.key === "reply_interested") && l.pipelineId ? ((await this.pipelines.afterContacted(this.prisma, l.pipelineId))?.name ?? null) : null
     return {
       recommendations: recs,
       ...this.view(l),
+      pipeline,
       person,
       moves: l.moves.map((m) => this.moveView(m)),
       available: moves.map((m) => ({
@@ -92,15 +109,48 @@ export class JourneyService {
         reasonRequired: !!m.reasonRequired,
         untilRequired: !!m.untilRequired,
         ends: !!m.ends,
-        to: posLabel(m.to(p)),
+        to: m.key === "reply_interested" && interestedTo ? interestedTo : posLabel(m.to(p)),
         blockers: m.check === "target_ready" ? (targetCheck?.blockers ?? []) : [],
+        /** The current pipeline stage isn't finished: moving forward is an override. */
+        incomplete: isForward(p, m.to(p)) ? stageMissing : [],
         warnings: m.check === "target_ready" ? (targetCheck?.warnings ?? []) : [],
         /** For decisions: the gates' recommendation, and whether this move goes against it (an override). */
         recommendation: m.decision ? { ...recs[m.decision.stage], stage: m.decision.stage, override: !m.decision.agrees.includes(recs[m.decision.stage].value) } : null,
       })),
       events: EVENTS.filter((e) => e.from(p)).map((e) => ({ type: e.type, label: e.label, to: posLabel(e.to(p)) })),
+      /** Move to Target asks which pipeline: the live ones, default first. */
+      pipelineChoices: moves.some((m) => m.key === "to_target") ? await this.pipelines.live() : [],
       canUndo: !!lastUndoable && lastUndoable.fromStage !== null && me.permissions.has("control.undo"),
       undoLabel: lastUndoable && lastUndoable.fromStage ? `Back to ${posLabel({ stage: lastUndoable.fromStage, lane: lastUndoable.fromLane })}` : null,
+    }
+  }
+
+  /** The lead's pipeline, its stages (to draw the path), where it is, its checklist and the next custom step. */
+  private async pipelineView(l: Lead) {
+    if (!l.pipelineId) return null
+    const pl = await this.prisma.pipeline.findUnique({ where: { id: l.pipelineId }, include: { stages: { where: { removedAt: null }, orderBy: { position: "asc" } } } })
+    if (!pl) return null
+    const stage = pl.stages.find((s) => s.id === l.pipelineStageId) ?? null
+    const list = ((stage?.actions ?? []) as StageAction[]).find((a) => a.type === "checklist")
+    const ticks = stage && list ? await this.prisma.leadChecklistTick.findMany({ where: { leadId: l.id, stageId: stage.id, undoneAt: null } }) : []
+    const next = !l.lane && !isClosed(l) ? await this.pipelines.nextStep(this.prisma, l.pipelineId, l.pipelineStageId, l.stage) : null
+    const missing = !l.lane && !isClosed(l) ? await this.missing(this.prisma, l) : []
+    const outreach = !next && (await this.outreachWaiting(this.prisma, l))
+    // A step that sends its own emails is finished by an Interested reply, not by a click on "Next step".
+    const replyStep = this.sendsSequence(stage)
+    const replied = l.flags.includes("reply_received")
+    return {
+      id: pl.id,
+      name: pl.name,
+      status: pl.status,
+      stages: pl.stages.map((s) => ({ id: s.id, name: s.name, type: s.type })),
+      stage: stage ? { id: stage.id, name: stage.name, type: stage.type, description: stage.description, actions: ((stage.actions ?? []) as StageAction[]).map((a) => a.type) } : null,
+      checklist: list && list.type === "checklist" ? list.items.map((item) => { const t = ticks.find((x) => x.item === item); return { item, done: !!t, by: t?.doneByLabel ?? null, at: t?.doneAt ?? null } }) : [],
+      /** "Next step" (a custom step), or "Start outreach" at the end of the Target part; `missing` = an override. */
+      next: next && replyStep && !replied ? null : next && replyStep ? { id: next.id, name: `Reply: Interested → ${next.name}`, description: `An Interested reply to this step's emails (marked Interested in lemlist, it moves by itself): on to ${next.name}.`, moveKey: PIPELINE_NEXT } : next ? { id: next.id, name: `Next step: ${next.name}`, description: next.description, moveKey: PIPELINE_NEXT } : outreach ? { id: "outreach", name: "Start outreach (lemlist)", description: "The Target steps are done: the outreach sequence goes to lemlist, and the first email moves the lead to Contacted.", moveKey: PIPELINE_NEXT } : null,
+      missing,
+      /** At a step that sends its own emails: what moves the lead on from here. */
+      waitingReply: replyStep && !l.lane && !isClosed(l) ? (replied ? `A reply came in to this step's emails: mark its outcome. Interested: on to ${next?.name ?? "the next stage"} (the button below). Not now: Nurture. Not interested: Disqualified.` : `Waiting for a reply to this step's emails: the reply buttons appear when lemlist reports one (or record "Reply received" from the ⋯ menu). Marked Interested in lemlist, it moves on to ${next?.name ?? "the next stage"} by itself.`) : null,
     }
   }
 
@@ -113,8 +163,9 @@ export class JourneyService {
       ...m,
       fromUntil: showDate(m.fromUntil),
       toUntil: showDate(m.toUntil),
-      from: m.fromStage ? posLabel({ stage: m.fromStage, lane: m.fromLane }) : null,
-      to: posLabel({ stage: m.toStage, lane: m.toLane }),
+      // In a lane (Nurture, Disqualified…) the lane is the position; otherwise the pipeline stage's own name.
+      from: m.fromStage ? (!m.fromLane && m.fromStep ? m.fromStep : posLabel({ stage: m.fromStage, lane: m.fromLane })) : null,
+      to: !m.toLane && m.toStep ? m.toStep : posLabel({ stage: m.toStage, lane: m.toLane }),
       label: moveLabel(m.moveKey),
     }
   }
@@ -144,7 +195,12 @@ export class JourneyService {
       const name = `${contact.firstName} ${contact.lastName}`.trim()
       if (!contact.email) blockers.push(`Add ${name}'s email.`)
       else if (contact.emailStatus !== "verified") blockers.push(`Verify ${name}'s email (${contact.email}).`)
-      if (!contact.linkedinUrl) blockers.push(`Add ${name}'s LinkedIn profile.`)
+      // LinkedIn: needed for Target only when Settings → Fields makes "LinkedIn profile" required for people.
+      if (!contact.linkedinUrl) {
+        const rule = await db.fieldRule.findFirst({ where: { entity: "person", key: "linkedin" } })
+        if (rule?.required) blockers.push(`Add ${name}'s LinkedIn profile (required in Settings → Fields).`)
+        else warnings.push(`${name} has no LinkedIn profile.`)
+      }
     }
     if (!b.people.some((x) => x.person.buyingRoleCode === "SIGNER")) warnings.push("No signer is named yet. It will be flagged when a call is booked.")
     const kb = await this.facts.targetCheck(db, l.brandId)
@@ -176,38 +232,72 @@ export class JourneyService {
     until: Date | null,
     move: { moveKey: string; kind: "person" | "system" | "override" | "undo"; reasonCode?: string | null; reason?: string | null; eventKey?: string | null; actorId: string | null; actorLabel: string; undoOfId?: string; by: RequestUser | null; recommendation?: string | null; isOverride?: boolean },
     ip: string | null,
+    /** Where it lands in its pipeline, when the move decides it (Move to Target, a custom step). */
+    pipe?: { pipelineId: string | null; stageId: string | null },
   ) {
     const stageChanged = to.stage !== l.stage
     const toUntil = to.lane ? until : null
     const closed = isClosed(to)
+    // The pipeline position follows the stage: the pipeline's stage of the new type. Back at Register the pipeline is
+    // let go (it is chosen again at Target); a lead without one past Register runs in the default pipeline.
+    let pipelineId = pipe ? pipe.pipelineId : l.pipelineId
+    let stageId = pipe ? pipe.stageId : l.pipelineStageId
+    if (!pipe && stageChanged) {
+      if (to.stage === "register") [pipelineId, stageId] = [null, null]
+      else {
+        if (!pipelineId) pipelineId = (await db.pipeline.findFirst({ where: { isDefault: true, archivedAt: null }, select: { id: true } }))?.id ?? null
+        // An Interested reply (Contacted → Warm) goes on to the stage after Contacted: a custom step there, else Warm.
+        const interestedReply = l.stage === "contacted" && !l.lane && to.stage === "warm" && !to.lane
+        stageId = pipelineId ? ((interestedReply ? await this.pipelines.afterContacted(db, pipelineId) : await this.pipelines.stageOfType(db, pipelineId, to.stage))?.id ?? null) : null
+      }
+    }
     await db.lead.update({
       where: { id: l.id },
-      data: { stage: to.stage, lane: to.lane, laneUntil: toUntil, flags, ...(stageChanged || to.lane !== l.lane ? { stageChangedAt: new Date() } : {}), closedAt: closed ? (l.closedAt ?? new Date()) : null },
+      data: { stage: to.stage, lane: to.lane, laneUntil: toUntil, flags, pipelineId, pipelineStageId: stageId, ...(stageChanged || to.lane !== l.lane || stageId !== l.pipelineStageId ? { stageChangedAt: new Date() } : {}), closedAt: closed ? (l.closedAt ?? new Date()) : null },
     })
-    // "Send automatically" (Settings → Outreach, key "outreach.auto"): a lead arriving at Target is queued for lemlist
-    // with this move (so the job only exists if the move commits) and runs 5 minutes later. Undoing back to Target doesn't send.
-    const reachedTarget = to.stage === "target" && !to.lane && !(l.stage === "target" && !l.lane) && move.kind !== "undo"
-    if (reachedTarget) {
-      const auto = await db.integrationState.findUnique({ where: { key: "outreach.auto" } })
-      if ((auto?.value as { on?: boolean } | null)?.on === true) await this.queue.enqueue("lemlist.auto_push", { leadId: l.id }, { db, createdById: move.by?.id ?? null, maxAttempts: 3, runAt: new Date(Date.now() + AUTO_SEND_GRACE_MS) })
+    // Stage actions (Settings → Pipelines). The email sequence on the Target stage: a lead arriving at Target is
+    // queued for lemlist with this move (so the job only exists if the move commits) and runs 5 minutes later, so a
+    // mistaken move can be taken back. Undoing back to Target doesn't send.
+    const entered = stageId && stageId !== l.pipelineStageId && !to.lane && move.kind !== "undo" ? await db.pipelineStage.findUnique({ where: { id: stageId } }) : null
+    const actions = ((entered?.actions ?? []) as StageAction[]).map((a) => a.type)
+    // Forward in the pipeline (from a live stage to a later one): the booking emails and a step's sequence only go out
+    // then, not when a lead comes back (a cancelled booking, Hot → Warm) or is undone.
+    const prev = entered && l.pipelineStageId ? await db.pipelineStage.findUnique({ where: { id: l.pipelineStageId } }) : null
+    const forward = !!entered && !l.lane && (!prev || prev.pipelineId !== entered.pipelineId || prev.position < entered.position)
+    // When the Target stage has a checklist or form, or custom steps follow it, the sequence waits until that part of
+    // the pipeline is finished (stageDone, or "Start outreach" on the lead).
+    if (entered && to.stage === "target" && !(l.stage === "target" && !l.lane) && actions.includes("email_sequence")) {
+      const waits = this.hasRequirements(entered) || !!(await this.pipelines.nextStep(db, pipelineId, stageId))
+      if (!waits) await this.queue.enqueue("lemlist.auto_push", { leadId: l.id }, { db, createdById: move.by?.id ?? null, maxAttempts: 3, runAt: new Date(Date.now() + AUTO_SEND_GRACE_MS) })
     }
-    // Outreach after a reply. Interested (Contacted → Warm): the booking emails are queued for lemlist when
-    // "outreach.booking_auto" is on. Any other way out of Contacted or Warm (not interested, not now, suppressed, a
-    // booked call…): the lead's lemlist emails are stopped. Putting a lead on hold doesn't stop them.
+    // "Send a form" on the stage entered: the form's email with a personal link, 5 minutes later.
+    for (const a of (entered?.actions ?? []) as StageAction[])
+      if (a.type === "form") await this.queue.enqueue("forms.invite", { leadId: l.id, formId: a.formId, stageId: entered!.id }, { db, createdById: move.by?.id ?? null, maxAttempts: 3, runAt: new Date(Date.now() + AUTO_SEND_GRACE_MS) })
+    // Outreach after a reply. Arriving at Warm from an earlier stage (an Interested reply, or an inbound enquiry): the
+    // booking emails, when the Warm stage has that action. Any other way out of Contacted or Warm (not interested, not
+    // now, suppressed, a booked call…): the lead's lemlist emails are stopped. Putting a lead on hold doesn't stop them.
     const fromOut = !l.lane && (l.stage === "contacted" || l.stage === "warm")
-    const interested = l.stage === "contacted" && !l.lane && to.stage === "warm" && !to.lane && move.kind !== "undo"
+    const toWarm = !l.lane && ["register", "target", "contacted"].includes(l.stage) && to.stage === "warm" && !to.lane && move.kind !== "undo"
     const stays = to.stage === l.stage && to.lane === l.lane
-    if (interested) {
-      const auto = await db.integrationState.findUnique({ where: { key: "outreach.booking_auto" } })
-      if ((auto?.value as { on?: boolean } | null)?.on === true) await this.queue.enqueue("lemlist.booking_push", { leadId: l.id }, { db, createdById: move.by?.id ?? null, maxAttempts: 3, runAt: new Date(Date.now() + AUTO_SEND_GRACE_MS) })
-    } else if (fromOut && !stays && to.lane !== "on_hold") {
+    // The Warm stage's booking emails: when the lead reaches it going forward (straight from the Interested reply, or
+    // from the custom steps after Contacted). A custom step's own sequence: when the lead reaches that step.
+    if (forward && actions.includes("booking_emails") && entered!.type === "warm") await this.queue.enqueue("lemlist.booking_push", { leadId: l.id }, { db, createdById: move.by?.id ?? null, maxAttempts: 3, runAt: new Date(Date.now() + AUTO_SEND_GRACE_MS) })
+    if (forward && actions.includes("email_sequence") && entered!.type === "custom") await this.queue.enqueue("lemlist.step_push", { leadId: l.id, stageId: entered!.id }, { db, createdById: move.by?.id ?? null, maxAttempts: 3, runAt: new Date(Date.now() + AUTO_SEND_GRACE_MS) })
+    if (toWarm) {
+      // Interested: lemlist already stopped the sequence on the reply; nothing to stop.
+    } else if ((fromOut && !stays && to.lane !== "on_hold") || (l.lane === "nurture" && to.lane !== "nurture")) {
+      // (Leaving Nurture stops its nurture emails too.)
       await this.queue.enqueue("lemlist.stop_lead", { leadId: l.id, why: `${posLabel(l)} → ${posLabel(to)}` }, { db, createdById: move.by?.id ?? null, maxAttempts: 6 })
     }
+    // The pipeline stages' own names, for the history ("Email Sequence Step → Form Only" rather than "Warm → Warm").
+    const stepName = async (id: string | null) => (id ? ((await db.pipelineStage.findUnique({ where: { id }, select: { name: true } }))?.name ?? null) : null)
     const row = await db.leadMove.create({
       data: {
         leadId: l.id,
         moveKey: move.moveKey,
         kind: move.kind,
+        fromStep: await stepName(l.pipelineStageId),
+        toStep: await stepName(stageId),
         fromStage: l.stage,
         fromLane: l.lane,
         fromUntil: l.laneUntil,
@@ -267,6 +357,41 @@ export class JourneyService {
     return lead
   }
 
+  /**
+   * An inbound enquiry accepted in Enquiries: the brand's lead goes to Warm in a pipeline (the form's, else the
+   * default), and the Warm stage's actions run (the booking link). No open lead: one is opened straight at Warm. A
+   * lead already at Warm or further, or in a side lane, stays where it is.
+   */
+  async enterInbound(brandId: string, personId: string, pipelineId: string | null, note: string, me: RequestUser, ip: string | null) {
+    return this.prisma.$transaction(async (tx) => {
+      const open = await tx.lead.findFirst({ where: { brandId, closedAt: null } })
+      if (open && (open.lane || !["register", "target", "contacted"].includes(open.stage))) return { leadId: open.id, moved: false, at: posLabel(open), pipeline: null as string | null }
+      const pid = open?.pipelineId ?? pipelineId
+      const pl = pid ? await tx.pipeline.findFirst({ where: { id: pid, archivedAt: null } }) : await tx.pipeline.findFirst({ where: { isDefault: true, archivedAt: null, status: "live" } })
+      if (!pl) throw badRequest("No pipeline is live yet (Settings \u2192 Pipelines).")
+      if (!open && pl.status !== "live") throw badRequest(`${pl.name} isn't live, so leads can't join it.`)
+      const warm = await this.pipelines.stageOfType(tx, pl.id, "warm")
+      if (!warm) throw badRequest(`${pl.name} has no Warm stage.`)
+      if (open) {
+        await tx.lead.update({ where: { id: open.id }, data: { personId, source: open.stage === "register" ? "enquiry" : open.source } })
+        const l = await this.lock(tx, open.id)
+        await this.apply(tx, l, { stage: "warm", lane: null }, l.flags.filter((f) => f !== "reply_received"), null, { moveKey: "inbound", kind: "person", reason: note, actorId: me.id, actorLabel: actorLabel(me), by: me }, ip, { pipelineId: pl.id, stageId: warm.id })
+        return { leadId: open.id, moved: true, at: "Warm", pipeline: pl.name }
+      }
+      const b = await tx.brand.findUnique({ where: { id: brandId }, select: { name: true } })
+      const lead = await tx.lead.create({ data: { brandId, personId, source: "enquiry", stage: "warm", pipelineId: pl.id, pipelineStageId: warm.id, createdById: me.id } })
+      await tx.leadMove.create({ data: { leadId: lead.id, moveKey: "inbound", kind: "person", toStage: "warm", reason: note, actorId: me.id, actorLabel: actorLabel(me) } })
+      await this.gates.initFor(tx, lead.id, {}, null)
+      await this.audit.record({ actor: me, section: SECTION, action: `${b?.name ?? "A brand"}: lead opened at Warm (inbound enquiry)`, entityType: "lead", entityId: lead.id, after: `Pipeline: ${pl.name}`, reason: note, ip }, tx)
+      // A new lead at Warm: the stage's actions, as for a lead moving in.
+      for (const a of (warm.actions ?? []) as StageAction[]) {
+        if (a.type === "booking_emails") await this.queue.enqueue("lemlist.booking_push", { leadId: lead.id }, { db: tx, createdById: me.id, maxAttempts: 3, runAt: new Date(Date.now() + AUTO_SEND_GRACE_MS) })
+        if (a.type === "form") await this.queue.enqueue("forms.invite", { leadId: lead.id, formId: a.formId, stageId: warm.id }, { db: tx, createdById: me.id, maxAttempts: 3, runAt: new Date(Date.now() + AUTO_SEND_GRACE_MS) })
+      }
+      return { leadId: lead.id, moved: true, at: "Warm", pipeline: pl.name }
+    })
+  }
+
   async open(brandId: string, dto: OpenLeadDto, me: RequestUser, ip: string | null) {
     const lead = await this.prisma.$transaction((tx) => this.openIn(tx, brandId, dto, me, ip))
     return this.get(lead.id, me)
@@ -290,12 +415,14 @@ export class JourneyService {
   }
 
   private async moveIn(db: Db, id: string, dto: MoveDto, me: RequestUser, ip: string | null) {
+    if (dto.moveKey === PIPELINE_NEXT) return this.nextStepIn(db, id, dto, me, ip)
     const def: MoveDef | undefined = MOVES.find((m) => m.key === dto.moveKey)
     if (!def) throw badRequest(`There's no move called ${dto.moveKey}.`)
     if (!me.permissions.has(def.permission)) throw forbidden(`Your roles don't allow "${def.label}".`)
     const l = await this.lock(db, id)
     const from = pos(l)
     if (!def.from(from)) throw conflict(`${l.brand.name} is at ${posLabel(from)}, so "${def.label}" isn't possible. Reload to see where it is now.`)
+    if (def.needsFlag && !l.flags.includes(def.needsFlag)) throw conflict(`No reply has come in for ${l.brand.name} yet. If they replied another way (phone, another inbox), record "Reply received" from the lead's ⋯ menu first.`)
     let reasonCode: string | null = null
     if (def.reasonList) {
       if (!dto.reasonCode) throw badRequest("Pick a reason.")
@@ -330,15 +457,179 @@ export class JourneyService {
         flags = [...new Set([...flags, "decision_override"])]
       }
     }
+    // A forward move needs the current pipeline stage finished (checklist ticked, forms answered); otherwise it's an
+    // override: an override reason and one line, flagged on the lead.
+    if (isForward(from, def.to(from))) {
+      const missing = await this.missing(db, l)
+      if (missing.length) {
+        const note = await this.stepOverride(db, dto, l.brand.name, missing)
+        overrideNote = [overrideNote, note].filter(Boolean).join(" · ")
+        isOverride = true
+        flags = [...new Set([...flags, "step_override"])]
+      }
+    }
+    // Move to Target puts the lead in a pipeline: the one picked, or the default.
+    let pipe: { pipelineId: string; stageId: string } | undefined
+    let pipeNote: string | null = null
+    if (def.key === "to_target") {
+      const t = await this.pipelines.forTarget(db, dto.pipelineId)
+      pipe = { pipelineId: t.pipeline.id, stageId: t.stage.id }
+      pipeNote = `Pipeline: ${t.pipeline.name}`
+    }
     await this.apply(
       db,
       l,
       def.to(from),
       flags,
       until,
-      { moveKey: def.key, kind: "person", reasonCode, reason: [reason, overrideNote].filter(Boolean).join(" · ") || null, actorId: me.id, actorLabel: actorLabel(me), by: me, recommendation, isOverride },
+      { moveKey: def.key, kind: "person", reasonCode, reason: [reason, overrideNote, pipeNote].filter(Boolean).join(" · ") || null, actorId: me.id, actorLabel: actorLabel(me), by: me, recommendation, isOverride },
       ip,
+      pipe,
     )
+  }
+
+  /** A custom step of the lead's pipeline: on to the next step, by hand. The stage and lane don't change. */
+  private async nextStepIn(db: Db, id: string, dto: MoveDto, me: RequestUser, ip: string | null) {
+    if (!me.permissions.has("records.edit")) throw forbidden(`Your roles don't allow moving leads between pipeline steps.`)
+    const l = await this.lock(db, id)
+    if (l.lane || isClosed(l)) throw conflict(`${l.brand.name} is at ${posLabel(l)}, so it can't move to a pipeline step.`)
+    const missing = await this.missing(db, l)
+    const note = missing.length ? await this.stepOverride(db, dto, l.brand.name, missing) : null
+    let flags = missing.length ? [...new Set([...l.flags, "step_override"])] : l.flags
+    const next = await this.pipelines.nextStep(db, l.pipelineId, l.pipelineStageId, l.stage)
+    if (next) {
+      const cur = l.pipelineStageId ? await db.pipelineStage.findUnique({ where: { id: l.pipelineStageId } }) : null
+      // A step that sends emails moves on with the Interested reply: only once a reply has come in; it clears the flag.
+      if (this.sendsSequence(cur)) {
+        if (!l.flags.includes("reply_received")) throw conflict(`No reply has come in to ${l.brand.name}'s step emails yet. If they replied another way, record "Reply received" from the lead's ⋯ menu first.`)
+        flags = flags.filter((f) => f !== "reply_received")
+      }
+      await this.apply(db, l, pos(l), flags, l.laneUntil, { moveKey: PIPELINE_NEXT, kind: missing.length ? "override" : "person", reason: [this.sendsSequence(cur) ? "Reply: Interested" : null, dto.reason?.trim(), `Step: ${next.name}`, note].filter(Boolean).join(" · "), actorId: me.id, actorLabel: actorLabel(me), by: me, isOverride: !!missing.length }, ip, { pipelineId: l.pipelineId, stageId: next.id })
+      return
+    }
+    if (!(await this.outreachWaiting(db, l))) throw conflict(`${l.brand.name} has no next step here. Reload to see where it is now.`)
+    if (missing.length) await db.lead.update({ where: { id: l.id }, data: { flags } })
+    await this.startOutreach(db, l, me, [dto.reason?.trim(), note].filter(Boolean).join(" · ") || null, ip)
+  }
+
+  // ---------------------------------------------------------------- Stage requirements
+
+  /** A custom step with "Send the email sequence": it waits for an Interested reply before the lead moves on. */
+  private sendsSequence(stage: { type: string; actions: unknown } | null) {
+    return stage?.type === "custom" && ((stage.actions ?? []) as StageAction[]).some((a) => a.type === "email_sequence")
+  }
+
+  /** Whether a stage asks for anything (a checklist or a form) before the lead moves on. */
+  private hasRequirements(stage: { actions: unknown } | null) {
+    return ((stage?.actions ?? []) as StageAction[]).some((a) => a.type === "checklist" || a.type === "form")
+  }
+
+  /** What the lead's current stage still needs: unticked checklist items, forms nobody has answered yet. */
+  private async missing(db: Db, l: Pick<Lead, "id" | "pipelineStageId">) {
+    if (!l.pipelineStageId) return []
+    const stage = await db.pipelineStage.findUnique({ where: { id: l.pipelineStageId } })
+    const out: string[] = []
+    for (const a of (stage?.actions ?? []) as StageAction[]) {
+      if (a.type === "checklist") {
+        const ticks = await db.leadChecklistTick.findMany({ where: { leadId: l.id, stageId: stage!.id, undoneAt: null }, select: { item: true } })
+        for (const item of a.items) if (!ticks.some((t) => t.item === item)) out.push(`Tick "${item}"`)
+      }
+      if (a.type === "form") {
+        const answered = await db.formInvite.count({ where: { leadId: l.id, formId: a.formId, answeredAt: { not: null } } })
+        if (!answered) {
+          const f = await db.form.findUnique({ where: { id: a.formId }, select: { name: true } })
+          out.push(`Get "${f?.name ?? "the form"}" answered`)
+        }
+      }
+    }
+    return out
+  }
+
+  /** Moving on with a stage not finished: an override reason from the list and one line. Returns the note. */
+  private async stepOverride(db: Db, dto: { overrideReasonCode?: string | null; overrideReason?: string }, brand: string, missing: string[]) {
+    if (!dto.overrideReasonCode || !dto.overrideReason?.trim()) throw badRequest(`${brand}'s stage isn't finished: ${missing.join("; ")}. To move on anyway, pick an override reason and write one line.`)
+    const v = await db.listValue.findUnique({ where: { listKey_code: { listKey: "override_reason", code: dto.overrideReasonCode } } })
+    if (!v || v.retiredAt) throw badRequest("Pick an override reason from the list.")
+    return `Override (stage not finished: ${missing.join("; ")}): ${v.label}: ${dto.overrideReason.trim()}`
+  }
+
+  /** At the end of the Target part (no custom step after it), with the outreach sequence not sent yet. */
+  private async outreachWaiting(db: Db, l: Pick<Lead, "id" | "stage" | "lane" | "pipelineId" | "pipelineStageId">) {
+    if (l.stage !== "target" || l.lane || !l.pipelineId) return false
+    if (await this.pipelines.nextStep(db, l.pipelineId, l.pipelineStageId)) return false
+    return !(await db.outreachSend.findFirst({ where: { leadId: l.id, kind: "sequence", status: { not: "failed" } } }))
+  }
+
+  /** Whether the pipeline's Target stage sends the email sequence by itself ("Send the email sequence"). */
+  private async targetSends(db: Db, pipelineId: string | null) {
+    const target = pipelineId ? await this.pipelines.stageOfType(db, pipelineId, "target") : null
+    return ((target?.actions ?? []) as StageAction[]).some((a) => a.type === "email_sequence")
+  }
+
+  /** The Target part is finished: the email sequence goes to lemlist (once), even when the Target stage doesn't name
+   *  a template (the template matrix picks it by category, sub-category and lane). */
+  private async startOutreach(db: Db, l: Lead & { brand: { name: string } }, by: RequestUser | null, note: string | null, ip: string | null) {
+    await this.queue.enqueue("lemlist.auto_push", { leadId: l.id, manual: true }, { db, createdById: by?.id ?? null, maxAttempts: 3, uniqueKey: `outreach:${l.id}:${l.pipelineStageId}`, runAt: new Date(Date.now() + AUTO_SEND_GRACE_MS) })
+    await this.audit.record({ actor: by ?? { label: "System (pipeline)" }, section: SECTION, action: `${l.brand.name}: Target steps finished; outreach queued for lemlist`, entityType: "lead", entityId: l.id, reason: note, ip }, db)
+  }
+
+  /**
+   * After a checklist tick or a form answer: when the lead's current stage asks for something and it's all done, the
+   * lead moves on by itself: to the next custom step, or (at the end of the Target part) its outreach starts.
+   */
+  async stageDone(leadId: string, by: RequestUser | null) {
+    await this.prisma.$transaction(async (tx) => {
+      const l = await this.lock(tx, leadId)
+      if (l.lane || isClosed(l) || !l.pipelineStageId) return
+      const stage = await tx.pipelineStage.findUnique({ where: { id: l.pipelineStageId } })
+      // A step that sends emails isn't finished by its checklist or form alone: it waits for the Interested reply.
+      if (!this.hasRequirements(stage) || this.sendsSequence(stage) || (await this.missing(tx, l)).length) return
+      const next = await this.pipelines.nextStep(tx, l.pipelineId, l.pipelineStageId, l.stage)
+      if (next) {
+        await this.apply(tx, l, pos(l), l.flags, l.laneUntil, { moveKey: PIPELINE_NEXT, kind: "system", reason: `${stage!.name} finished · Step: ${next.name}`, actorId: null, actorLabel: by ? `System (after ${actorLabel(by)})` : "System (form answered)", by }, null, { pipelineId: l.pipelineId, stageId: next.id })
+      } else if ((await this.outreachWaiting(tx, l)) && (stage!.type === "custom" || (await this.targetSends(tx, l.pipelineId)))) {
+        // The last step before Contacted is finished: outreach starts by itself, as Target used to start it (the
+        // Target stage's template, or the template matrix by category, sub-category and lane). On the Target stage
+        // itself (no steps after it), only when it has "Send the email sequence".
+        await this.startOutreach(tx, l, null, `${stage!.name} finished`, null)
+      }
+    })
+  }
+
+  /**
+   * An Interested reply to a custom step's own sequence (marked in lemlist): the lead moves on to its next stage, as
+   * "Next step" would, when it is still at that step and the step's checklist and forms are done. Applied once.
+   */
+  async stepInterested(leadId: string, stageId: string, eventKey: string, note: string) {
+    return this.prisma.$transaction(async (tx) => {
+      if (await tx.leadMove.findUnique({ where: { eventKey } })) return "Already applied."
+      const l = await this.lock(tx, leadId)
+      if (l.lane || isClosed(l) || l.pipelineStageId !== stageId) return "Recorded (the lead has moved on from that step)."
+      const next = await this.pipelines.nextStep(tx, l.pipelineId, l.pipelineStageId, l.stage)
+      if (!next) return "Recorded (no next step after it; move the lead on by hand)."
+      const missing = await this.missing(tx, l)
+      if (missing.length) return `Recorded (interested, but the step isn't finished: ${missing.join("; ")}).`
+      await this.apply(tx, l, pos(l), l.flags.filter((f) => f !== "reply_received"), l.laneUntil, { moveKey: PIPELINE_NEXT, kind: "system", reason: `${note} · Step: ${next.name}`, eventKey, actorId: null, actorLabel: "System (lemlist)", by: null }, null, { pipelineId: l.pipelineId, stageId: next.id })
+      return `Interested: moved on to ${next.name}.`
+    })
+  }
+
+  /** Ticks or unticks a checklist item of the lead's current pipeline stage. */
+  async tick(id: string, dto: { item: string; done: boolean }, me: RequestUser, ip: string | null) {
+    if (!me.permissions.has("records.edit")) throw forbidden("Your roles don't allow ticking checklists.")
+    await this.prisma.$transaction(async (tx) => {
+      const l = await this.lock(tx, id)
+      const stage = l.pipelineStageId ? await tx.pipelineStage.findUnique({ where: { id: l.pipelineStageId } }) : null
+      const list = ((stage?.actions ?? []) as StageAction[]).find((a) => a.type === "checklist")
+      if (!stage || !list || list.type !== "checklist" || !list.items.includes(dto.item)) throw badRequest("That item isn't on this stage's checklist.")
+      const open = await tx.leadChecklistTick.findFirst({ where: { leadId: id, stageId: stage.id, item: dto.item, undoneAt: null } })
+      if (dto.done === !!open) return
+      if (dto.done) await tx.leadChecklistTick.create({ data: { leadId: id, stageId: stage.id, item: dto.item, doneById: me.id, doneByLabel: actorLabel(me) } })
+      else await tx.leadChecklistTick.update({ where: { id: open!.id }, data: { undoneAt: new Date() } })
+      await this.audit.record({ actor: me, section: SECTION, action: `${l.brand.name}: ${dto.done ? "ticked" : "unticked"} "${dto.item}" (${stage.name})`, entityType: "lead", entityId: id, ip }, tx)
+    })
+    if (dto.done) await this.stageDone(id, me)
+    return this.get(id, me)
   }
 
   /** The same move for many leads; each lead succeeds or fails on its own, with the reason. */
@@ -371,7 +662,7 @@ export class JourneyService {
       let flags = [...new Set([...l.flags.filter((f) => !(def.clear ?? []).includes(f)), ...(def.set ?? [])])]
       if (def.signerCheck && !(await this.hasSigner(tx, l.brandId))) flags = [...new Set([...flags, "no_signer"])]
       const label = actor ? `System (recorded by ${actor.name})` : "System"
-      await this.apply(tx, l, def.to(from), flags, l.laneUntil, { moveKey: `event.${def.type}`, kind: "system", reason: dto.note?.trim() || null, eventKey, actorId: null, actorLabel: label, by: actor }, ip)
+      await this.apply(tx, l, def.to(from), flags, dateOnly(dto.until) ?? l.laneUntil, { moveKey: `event.${def.type}`, kind: "system", reason: dto.note?.trim() || null, eventKey, actorId: null, actorLabel: label, by: actor }, ip)
       return { ignored: false }
     })
     return actor ? { ...result, lead: await this.get(id, actor) } : result
@@ -413,7 +704,14 @@ export class JourneyService {
         if (other) throw conflict(`${l.brand.name} already has another open lead at ${posLabel(other)}.`)
       }
       await tx.leadMove.update({ where: { id: last.id }, data: { undoneAt: new Date(), undoneById: me.id } })
-      await this.apply(tx, l, back, last.fromFlags, last.fromUntil, { moveKey: "undo", kind: "undo", reason, actorId: me.id, actorLabel: actorLabel(me), undoOfId: last.id, by: me }, ip)
+      // Undoing "Next step": back to the pipeline stage just before the current one.
+      let pipe: { pipelineId: string | null; stageId: string | null } | undefined
+      if (last.moveKey === PIPELINE_NEXT && l.pipelineId) {
+        const stages = await tx.pipelineStage.findMany({ where: { pipelineId: l.pipelineId, removedAt: null }, orderBy: { position: "asc" } })
+        const i = stages.findIndex((x) => x.id === l.pipelineStageId)
+        pipe = { pipelineId: l.pipelineId, stageId: (i > 0 ? stages.at(i - 1)?.id : null) ?? l.pipelineStageId }
+      }
+      await this.apply(tx, l, back, last.fromFlags, last.fromUntil, { moveKey: "undo", kind: "undo", reason, actorId: me.id, actorLabel: actorLabel(me), undoOfId: last.id, by: me }, ip, pipe)
     })
     return this.get(id, me)
   }

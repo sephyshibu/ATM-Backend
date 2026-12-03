@@ -60,6 +60,11 @@ export class PeopleService {
       if (email && email !== current?.email) {
         const clash = await emailOwner(db, email, current?.id)
         if (clash) throw conflict(`${email} already belongs to ${nameOf(clash)} at ${clash.organisation.name}.`)
+        // One email, one brand: a person on several brands can't be given an email.
+        if (current) {
+          const on = await db.brandPerson.count({ where: { personId: current.id, removedAt: null, brand: { archivedAt: null } } })
+          if (on > 1) throw badRequest(`${nameOf(current)} is on ${on} brands. One email can only be on one brand: unlink the others first.`)
+        }
       }
       data.email = email
       // A new address hasn't been checked yet.
@@ -125,6 +130,7 @@ export class PeopleService {
       const brandIds = [...new Set(dto.brandIds ?? [])]
       const brands = brandIds.length ? await tx.brand.findMany({ where: { id: { in: brandIds }, organisationId: org.id, archivedAt: null } }) : []
       if (brands.length !== brandIds.length) throw badRequest("A person can only be linked to active brands of their own organisation.")
+      if (brands.length > 1 && dto.email?.trim()) throw badRequest("One email can only be on one brand: pick one brand for this person.")
       const data = (await this.prepare(dto, null, tx)) as Prisma.PersonUncheckedCreateInput
       const p = await tx.person.create({ data: { ...data, firstName: dto.firstName!.trim(), organisationId: org.id, createdById: me.id, updatedById: me.id } })
       if (brands.length) await tx.brandPerson.createMany({ data: brands.map((b) => ({ brandId: b.id, personId: p.id, addedById: me.id })) })

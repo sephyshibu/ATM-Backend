@@ -213,6 +213,7 @@ export class SchedulingService {
       slotIncrementMins: et.slotIncrementMins,
       maxPerDay: et.maxPerDay,
       timezone: et.timezone,
+      coHostIds: et.coHostIds,
       questions: et.questions as Question[],
       availability: et.availability.map((w) => ({ weekday: w.weekday, startMinute: w.startMinute, endMinute: w.endMinute })).sort((a, b) => a.weekday - b.weekday || a.startMinute - b.startMinute),
       active: et.active,
@@ -237,8 +238,33 @@ export class SchedulingService {
     return et
   }
 
+  /**
+   * Co-hosts: other active CRM users whose calendars must also be free. Each must have Google Calendar connected,
+   * or the page couldn't promise a time when everyone is free.
+   */
+  private async cleanCoHosts(ids: string[] | undefined, hostId: string) {
+    const list = [...new Set(ids ?? [])].filter((x) => x !== hostId)
+    if (!list.length) return []
+    const users = await this.prisma.user.findMany({ where: { id: { in: list } }, select: { id: true, name: true, status: true } })
+    for (const id of list) {
+      const u = users.find((x) => x.id === id)
+      if (!u || u.status !== "active") throw badRequest("Pick active users as co-hosts.")
+      const c = await this.prisma.calendarConnection.findFirst({ where: { userId: id, provider: "GOOGLE", removedAt: null } })
+      if (!c) throw badRequest(`${u.name} hasn't connected Google Calendar yet (Meetings → Connect Google Calendar), so their free times can't be checked.`)
+    }
+    return list
+  }
+
+  /** People who can be co-hosts: active users, with whether their Google Calendar is connected. */
+  async coHostChoices(me: RequestUser) {
+    const users = await this.prisma.user.findMany({ where: { status: "active", id: { not: me.id } }, select: { id: true, name: true, email: true }, orderBy: { name: "asc" } })
+    const conns = await this.prisma.calendarConnection.findMany({ where: { userId: { in: users.map((u) => u.id) }, provider: "GOOGLE", removedAt: null }, select: { userId: true } })
+    return users.map((u) => ({ ...u, connected: conns.some((c) => c.userId === u.id) }))
+  }
+
   async createEventType(dto: EventTypeDto, me: RequestUser, ip: string | null) {
     this.check(dto)
+    const coHostIds = await this.cleanCoHosts(dto.coHostIds, me.id)
     const questions = this.cleanQuestions(dto.questions)
     const windows = this.cleanWindows(dto.availability)
     return this.prisma.$transaction(async (tx) => {
@@ -260,6 +286,7 @@ export class SchedulingService {
           maxPerDay: dto.maxPerDay ?? null,
           timezone: dto.timezone,
           questions: questions as unknown as Prisma.InputJsonValue,
+          coHostIds,
           active: dto.active ?? true,
           availability: { create: windows },
         },
@@ -272,6 +299,7 @@ export class SchedulingService {
 
   async updateEventType(id: string, dto: EventTypeDto, me: RequestUser, ip: string | null) {
     this.check(dto)
+    const coHostIds = dto.coHostIds === undefined ? undefined : await this.cleanCoHosts(dto.coHostIds, me.id)
     const questions = this.cleanQuestions(dto.questions)
     const windows = this.cleanWindows(dto.availability)
     return this.prisma.$transaction(async (tx) => {
@@ -297,6 +325,7 @@ export class SchedulingService {
           maxPerDay: dto.maxPerDay ?? null,
           timezone: dto.timezone,
           questions: questions as unknown as Prisma.InputJsonValue,
+          ...(coHostIds !== undefined ? { coHostIds } : {}),
           active: dto.active ?? before.active,
           availability: { create: windows },
         },
@@ -395,12 +424,34 @@ export class SchedulingService {
   private async openSlots(et: EventTypeFull, fromIso: string, toIso: string, ignoreBookingId?: string) {
     const from = new Date(Date.parse(fromIso) - 24 * 3600_000)
     const to = new Date(Date.parse(toIso) + 24 * 3600_000)
-    // Every confirmed booking of this host counts as busy, whichever page it came from.
-    const existing = await this.prisma.booking.findMany({ where: { hostUserId: et.hostUserId, status: "confirmed", startsAt: { lt: to }, endsAt: { gt: from }, ...(ignoreBookingId ? { id: { not: ignoreBookingId } } : {}) }, select: { startsAt: true, endsAt: true } })
-    let external: google.Busy[] = []
+    // Every confirmed booking of the host or a co-host counts as busy, whichever page it came from.
+    const group = [et.hostUserId, ...et.coHostIds]
+    const existing = await this.prisma.booking.findMany({ where: { ...this.groupBusy(group), status: "confirmed", startsAt: { lt: to }, endsAt: { gt: from }, ...(ignoreBookingId ? { id: { not: ignoreBookingId } } : {}) }, select: { startsAt: true, endsAt: true } })
+    const external: google.Busy[] = []
     const token = await this.hostToken(et.hostUserId)
-    if (token) external = await google.freeBusy(token, from.toISOString(), to.toISOString())
+    if (token) external.push(...(await google.freeBusy(token, from.toISOString(), to.toISOString())))
+    // All must be free: each co-host's Google Calendar too. One that can't be read blocks every time, rather than
+    // offering a time that may clash.
+    for (const id of et.coHostIds) {
+      const t = await this.hostToken(id)
+      if (!t) {
+        this.log.warn(`Booking page ${et.slug}: a co-host's calendar can't be read, so no times are offered.`)
+        external.push({ start: from.toISOString(), end: to.toISOString() })
+        break
+      }
+      external.push(...(await google.freeBusy(t, from.toISOString(), to.toISOString())))
+    }
     return computeSlots({ settings: et, availability: et.availability, existing: existing.map((b) => ({ start: b.startsAt.toISOString(), end: b.endsAt.toISOString() })), externalBusy: external, fromIso, toIso })
+  }
+
+  /** Bookings that take any of these people's time: theirs as host, or a page where they're a co-host. */
+  private groupBusy(group: string[]): Prisma.BookingWhereInput {
+    return { OR: [{ hostUserId: { in: group } }, { eventType: { coHostIds: { hasSome: group } } }] }
+  }
+
+  /** Locks each person's calendar for this transaction, in a fixed order so two bookings can't deadlock. */
+  private async lockGroup(tx: Prisma.TransactionClient, group: string[]) {
+    for (const id of [...new Set(group)].sort()) await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${id}))`
   }
 
   private range(from?: string, to?: string, days = 20) {
@@ -468,9 +519,9 @@ export class SchedulingService {
     const person = live ? { id: live.id, brands: live.brands.filter((b) => !b.brand.archivedAt) } : null
 
     const booking = await this.prisma.$transaction(async (tx) => {
-      // One booking at a time per host, so two people can't take the same time.
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${et.hostUserId}))`
-      const clash = await tx.booking.findFirst({ where: { hostUserId: et.hostUserId, status: "confirmed", startsAt: { lt: end }, endsAt: { gt: start } } })
+      // One booking at a time per host (and co-host), so two people can't take the same time.
+      await this.lockGroup(tx, [et.hostUserId, ...et.coHostIds])
+      const clash = await tx.booking.findFirst({ where: { ...this.groupBusy([et.hostUserId, ...et.coHostIds]), status: "confirmed", startsAt: { lt: end }, endsAt: { gt: start } } })
       if (clash) throw conflict("That time was just taken. Please pick another.")
       const b = await tx.booking.create({
         data: {
@@ -541,7 +592,8 @@ export class SchedulingService {
           startIso: b.startsAt.toISOString(),
           endIso: b.endsAt.toISOString(),
           timeZone: et.timezone,
-          attendees: [b.inviteeEmail],
+          // Co-hosts are invited, so the meeting is on their calendars too.
+          attendees: [b.inviteeEmail, ...(await this.prisma.user.findMany({ where: { id: { in: et.coHostIds } }, select: { email: true } })).map((u) => u.email)],
           addMeet: et.conferencing === "GOOGLE_MEET",
           location: et.conferencing === "CUSTOM_LINK" ? (et.customLink ?? undefined) : undefined,
         })
@@ -637,8 +689,8 @@ ${answersText ? `<p style="color:#475467;white-space:pre-wrap">${escape(answersT
     const end = new Date(start.getTime() + et.durationMins * 60_000)
     if (!(await this.stillOpen(et, start, b.id))) throw conflict("That time is no longer available. Please pick another.")
     const moved = await this.prisma.$transaction(async (tx) => {
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${et.hostUserId}))`
-      const clash = await tx.booking.findFirst({ where: { hostUserId: et.hostUserId, status: "confirmed", id: { not: b.id }, startsAt: { lt: end }, endsAt: { gt: start } } })
+      await this.lockGroup(tx, [et.hostUserId, ...et.coHostIds])
+      const clash = await tx.booking.findFirst({ where: { ...this.groupBusy([et.hostUserId, ...et.coHostIds]), status: "confirmed", id: { not: b.id }, startsAt: { lt: end }, endsAt: { gt: start } } })
       if (clash) throw conflict("That time was just taken. Please pick another.")
       const u = await tx.booking.update({ where: { id: b.id }, data: { startsAt: start, endsAt: end, rescheduledFrom: b.startsAt } })
       await this.audit.record({ actor: { label: `Booking page (${b.inviteeName} <${b.inviteeEmail}>)` }, section: SECTION, action: `${b.inviteeName} moved ${et.name}`, entityType: "booking", entityId: b.id, before: whenText(b.startsAt, et.timezone), after: whenText(start, et.timezone), ip }, tx)

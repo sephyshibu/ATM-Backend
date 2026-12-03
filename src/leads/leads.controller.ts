@@ -4,7 +4,7 @@ import { CurrentUser, RequirePermissions } from "../common/decorators"
 import { requestIp, type AppRequest, type RequestUser } from "../common/request-user"
 import { JourneyService } from "./journey.service"
 import { GatesService } from "./gates.service"
-import { BulkMoveDto, CreateGateDefinitionDto, EventDto, MoveDto, OpenLeadDto, OverrideDto, SetGateDto, SetPersonDto, UndoDto, UpdateGateDefinitionDto } from "./leads.dto"
+import { BulkMoveDto, CreateGateDefinitionDto, EventDto, MoveDto, OpenLeadDto, OverrideDto, SetGateDto, SetPersonDto, TickDto, UndoDto, UpdateGateDefinitionDto } from "./leads.dto"
 
 // Leads: one brand in one journey, Register → Target → Contacted → Warm → Hot → SQL, with side lanes. Looking
 // needs "View brands and people". Each move checks its own permission in the journey engine (Target moves,
@@ -99,6 +99,13 @@ export class LeadsController {
   @RequirePermissions("control.undo")
   undo(@Param("id", ParseUUIDPipe) id: string, @Body() dto: UndoDto, @CurrentUser() me: RequestUser, @Req() req: AppRequest) {
     return this.journey.undo(id, dto, me, requestIp(req))
+  }
+
+  /** A checklist item of the lead's current pipeline stage. */
+  @Post(":id/checklist")
+  @RequirePermissions("records.edit")
+  tick(@Param("id", ParseUUIDPipe) id: string, @Body() dto: TickDto, @CurrentUser() me: RequestUser, @Req() req: AppRequest) {
+    return this.journey.tick(id, dto, me, requestIp(req))
   }
 
   @Patch(":id/person")

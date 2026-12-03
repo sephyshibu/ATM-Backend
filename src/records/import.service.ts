@@ -16,7 +16,7 @@ import { PrismaService } from "../prisma/prisma.service"
 import { coerceValue, type CustomEntity, type CustomValues, parseDate, splitList } from "./custom-fields.service"
 import { FieldRulesService } from "./field-rules.service"
 import { isUnknownText, matchChoice, parseNumberOrRange, parseRevenue, parseYear, splitNameTitle, splitPlaces, usdShort } from "./lenient"
-import { contactInclude, emailOwner, isStaleContact, normaliseDomain, normaliseUrl } from "./records-common"
+import { emailOwner, isStaleContact, normaliseDomain, normaliseUrl, oneBrandMessage, otherBrandOf } from "./records-common"
 import type { ImportDto, ImportRow, SaveMappingDto } from "./records.dto"
 import { TagsService } from "./tags.service"
 
@@ -163,7 +163,7 @@ type Ref = {
   required: Record<CustomEntity, Set<string>>
   gateCodes: { code: string; name: string }[]
   factDefs: FactDefinition[]
-  people: Map<string, { id: string; name: string; organisationId: string; organisationName: string }>
+  people: Map<string, { id: string; name: string; organisationId: string; organisationName: string; brands: { id: string; name: string }[] }>
 }
 
 type ExistingBrand = Prisma.BrandGetPayload<{ include: { organisation: { select: { id: true; name: true; excluded: true } }; people: { where: { removedAt: null }; select: { personId: true; isPrimary: true } }; leads: { select: { id: true; closedAt: true } } } }>
@@ -358,7 +358,7 @@ export class ImportService {
       brandEntity
         ? db.brand.findMany({ include: { organisation: { select: { id: true, name: true, excluded: true } }, people: { where: { removedAt: null }, select: { personId: true, isPrimary: true } }, leads: { select: { id: true, closedAt: true } } } })
         : Promise.resolve([] as ExistingBrand[]),
-      brandEntity ? db.person.findMany({ where: { archivedAt: null, email: { not: null } }, include: contactInclude }).then((rows) => rows.filter((p) => !isStaleContact(p))) : Promise.resolve([]),
+      brandEntity ? db.person.findMany({ where: { archivedAt: null, email: { not: null } }, include: { organisation: true, brands: { where: { removedAt: null }, select: { brand: { select: { id: true, name: true, archivedAt: true } } } } } }).then((rows) => rows.filter((p) => !isStaleContact(p))) : Promise.resolve([]),
       brandEntity ? db.gateDefinition.findMany({ where: { active: true }, select: { code: true, name: true } }) : Promise.resolve([]),
       brandEntity ? db.factDefinition.findMany({ where: { active: true } }) : Promise.resolve([] as FactDefinition[]),
     ])
@@ -377,7 +377,7 @@ export class ImportService {
       required: Object.fromEntries(Object.entries(required).map(([k, v]) => [k, new Set(v)])) as Record<CustomEntity, Set<string>>,
       gateCodes: gateDefs,
       factDefs,
-      people: new Map(people.map((p) => [p.email!, { id: p.id, name: `${p.firstName} ${p.lastName}`.trim(), organisationId: p.organisationId, organisationName: p.organisation.name }])),
+      people: new Map(people.map((p) => [p.email!, { id: p.id, name: `${p.firstName} ${p.lastName}`.trim(), organisationId: p.organisationId, organisationName: p.organisation.name, brands: p.brands.filter((b) => !b.brand.archivedAt).map((b) => ({ id: b.brand.id, name: b.brand.name })) }])),
     }
   }
 
@@ -485,7 +485,7 @@ export class ImportService {
   }
 
   /** A contact's columns (c1 or c2) as a person to add or link, or the reasons it can't be. Empty columns: null. */
-  private pickContact(ref: Ref, v: Record<string, unknown>, prefix: "c1" | "c2", orgId: string | null, orgKey: string, seenEmails: Map<string, { row: number; orgKey: string }>, row: number, warnings: string[]): ContactPlan | null {
+  private pickContact(ref: Ref, v: Record<string, unknown>, prefix: "c1" | "c2", orgId: string | null, orgKey: string, seenEmails: Map<string, { row: number; orgKey: string }>, row: number, warnings: string[], brandId: string | null = null): ContactPlan | null {
     const who = prefix === "c1" ? "Main contact" : "Second contact"
     const get = (k: string) => text(v[`${prefix}.${k}`])
     const keys = ["name", "firstName", "lastName", "jobTitle", "email", "emailVerified", "phone", "linkedin", "country", "buyingRole", "consent"]
@@ -517,11 +517,14 @@ export class ImportService {
     let existingId: string | null = null
     if (email) {
       const seen = seenEmails.get(email)
-      if (seen && seen.orgKey !== orgKey) issues.push(`${email} is also on row ${seen.row} under a different organisation.`)
+      // One email, one brand: the same email on two rows (two brands) is refused.
+      if (seen && seen.row !== row) issues.push(`${email} is also on row ${seen.row}. One email can only be on one brand.`)
       else if (!seen) seenEmails.set(email, { row, orgKey })
       const known = ref.people.get(email)
       if (known) {
-        if (orgId && known.organisationId === orgId) {
+        const other = known.brands.find((b) => b.id !== brandId)
+        if (orgId && known.organisationId === orgId && other) issues.push(`${email} is already on ${other.name}. One email can only be on one brand.`)
+        else if (orgId && known.organisationId === orgId) {
           existingId = known.id
           warnings.push(`${who}: ${known.name} (${email}) is already in Records and will be linked to this brand.`)
         } else issues.push(`${email} already belongs to ${known.name} at ${known.organisationName}.`)
@@ -752,7 +755,7 @@ export class ImportService {
       const orgId = org && "id" in org ? org.id : null
       const orgKey = orgId ?? `new:${lower(orgName)}`
       // Contacts: a contact that can't be added is left out with the reason; the brand is still imported.
-      const contacts = (["c1", "c2"] as const).map((p) => this.pickContact(ref, v, p, orgId, orgKey, seenEmails, row, warnings)).filter((c): c is ContactPlan => !!c)
+      const contacts = (["c1", "c2"] as const).map((p) => this.pickContact(ref, v, p, orgId, orgKey, seenEmails, row, warnings, existing?.id ?? null)).filter((c): c is ContactPlan => !!c)
       if (contacts.length === 2 && contacts[0].data.email && contacts[0].data.email === contacts[1].data.email) {
         warnings.push("Main and second contact have the same email, so the second contact was left out.")
         contacts.pop()
@@ -1023,6 +1026,8 @@ export class ImportService {
               }
             }
             if (!links.some((l) => l.personId === personId)) {
+              const elsewhere = await otherBrandOf(tx, personId!, brandId)
+              if (elsewhere) throw new Error(`Row ${p.row}: ${oneBrandMessage(elsewhere)}`)
               const primary = c.primary && !hasPrimary
               await tx.brandPerson.create({ data: { brandId, personId: personId!, isPrimary: primary, addedById: me.id } })
               links.push({ id: "", brandId, personId: personId!, isPrimary: primary, addedAt: new Date(), addedById: me.id, removedAt: null, removedById: null })

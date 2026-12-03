@@ -19,6 +19,13 @@ export class MoveDto {
   /** Deciding against the gates' recommendation: a reason from Lists → Override reasons, and one line. */
   @Transform(emptyToNull) @IsOptional() @IsString() @MaxLength(40) overrideReasonCode?: string | null
   @Transform(trim) @IsOptional() @IsString() @MaxLength(1000) overrideReason?: string
+  /** Move to Target: the pipeline the lead joins (the default when empty). */
+  @Transform(emptyToNull) @IsOptional() @IsUUID() pipelineId?: string | null
+}
+
+export class TickDto {
+  @Transform(trim) @IsString() @MaxLength(200) item!: string
+  @IsBoolean() done!: boolean
 }
 
 export class BulkMoveDto extends MoveDto {
@@ -30,6 +37,8 @@ export class EventDto {
   /** The event's own id from lemlist or the booking tool; the same id is applied once. */
   @Transform(trim) @IsOptional() @IsString() @MaxLength(200) eventKey?: string
   @Transform(trim) @IsOptional() @IsString() @MaxLength(500) note?: string
+  /** For an event that puts the lead in a dated lane (no_booking → Nurture): until when. */
+  @Transform(emptyToNull) @IsOptional() @Matches(DATE, { message: "Use a date like 2026-03-31." }) until?: string | null
 }
 
 export class OverrideDto {

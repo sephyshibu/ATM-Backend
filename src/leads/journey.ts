@@ -31,6 +31,7 @@ export const FLAG_LABELS: Record<string, string> = {
   override: "Moved by override",
   eligible_again: "Rest is over: it can start again",
   decision_override: "Decided against the gates' recommendation",
+  step_override: "Moved on with a pipeline stage not finished",
 }
 
 export type Pos = { stage: Stage; lane: Lane | null }
@@ -61,6 +62,10 @@ export type MoveDef = {
   set?: string[]
   /** Checked before moving; refused with the reasons if not met. */
   check?: "target_ready"
+  /** Shown (and allowed) only while the lead has this flag: the reply buttons need a reply ("reply_received"). */
+  needsFlag?: string
+  /** Hidden while the lead has this flag (a reply-specific button takes its place). */
+  hiddenWithFlag?: string
   /** Shown in red: it ends the journey. */
   ends?: boolean
   /** A decision the gates recommend on: deciding otherwise is an override (needs a reason, flagged, never blocked). */
@@ -76,22 +81,28 @@ export const MOVES: MoveDef[] = [
   { key: "unpark", label: "Back to Register", help: "Look at it again now.", permission: "leads.move_target", from: inLane("parked"), to: (p) => ({ ...p, lane: null }) },
   { key: "back_to_register", label: "Back to Register", help: "Take it out of Target before it is sent.", permission: "leads.move_target", from: at("target"), to: () => ({ stage: "register", lane: null }) },
 
-  // Contacted: one click for each reply's outcome (the reply itself only sets "Reply received")
-  { key: "reply_interested", label: "Reply: Interested", help: "Moves to Warm; the booking email goes out through lemlist (Settings → Outreach).", permission: "outreach.handle_replies", from: at("contacted"), to: () => ({ stage: "warm", lane: null }), clear: ["reply_received"] },
-  { key: "reply_not_now", label: "Reply: Not now", help: "To Nurture until the date they gave.", permission: "outreach.handle_replies", from: at("contacted"), to: (p) => ({ ...p, lane: "nurture" }), untilRequired: true, clear: ["reply_received"] },
-  { key: "reply_not_interested", label: "Reply: Not interested", help: "Disqualified, with a reason.", permission: "outreach.handle_replies", from: at("contacted"), to: (p) => ({ ...p, lane: "disqualified" }), reasonList: "disqualify_reason", clear: ["reply_received"], ends: true },
-  { key: "reply_wrong_person", label: "Reply: Wrong person", help: "Stays Contacted; add the right contact.", permission: "outreach.handle_replies", from: (p) => at("contacted")(p), to: (p) => p, clear: ["reply_received"] },
-  { key: "reply_out_of_office", label: "Reply: Out of office", help: "Stays Contacted; the sequence resumes later.", permission: "outreach.handle_replies", from: (p) => at("contacted")(p), to: (p) => p, clear: ["reply_received"] },
+  // Contacted: one click for each reply's outcome. Shown only once a reply has come in ("Reply received", set by
+  // lemlist, or recorded by hand from the events menu when the reply came another way).
+  { key: "reply_interested", label: "Reply: Interested", help: "On to the next stage of its pipeline (your step after Contacted, or Warm with its booking emails).", permission: "outreach.handle_replies", from: at("contacted"), to: () => ({ stage: "warm", lane: null }), clear: ["reply_received"], needsFlag: "reply_received" },
+  { key: "reply_not_now", label: "Reply: Not now", help: "To Nurture until the date they gave.", permission: "outreach.handle_replies", from: at("contacted"), to: (p) => ({ ...p, lane: "nurture" }), untilRequired: true, clear: ["reply_received"], needsFlag: "reply_received" },
+  { key: "reply_not_interested", label: "Reply: Not interested", help: "Disqualified, with a reason.", permission: "outreach.handle_replies", from: at("contacted"), to: (p) => ({ ...p, lane: "disqualified" }), reasonList: "disqualify_reason", clear: ["reply_received"], needsFlag: "reply_received", ends: true },
+  { key: "reply_wrong_person", label: "Reply: Wrong person", help: "Stays Contacted; add the right contact.", permission: "outreach.handle_replies", from: (p) => at("contacted")(p), to: (p) => p, clear: ["reply_received"], needsFlag: "reply_received" },
+  { key: "reply_out_of_office", label: "Reply: Out of office", help: "Stays Contacted; the sequence resumes later.", permission: "outreach.handle_replies", from: (p) => at("contacted")(p), to: (p) => p, clear: ["reply_received"], needsFlag: "reply_received" },
+
+  // A reply to a custom step's own emails (Warm or Hot behind the step): its outcome, once the reply has come in.
+  // Interested is the step's own button ("Reply: Interested → next stage").
+  { key: "step_reply_not_now", label: "Reply: Not now", help: "To Nurture until the date they gave.", permission: "outreach.handle_replies", from: (p) => at("warm")(p) || at("hot")(p), to: (p) => ({ ...p, lane: "nurture" }), untilRequired: true, clear: ["reply_received"], needsFlag: "reply_received" },
+  { key: "step_reply_not_interested", label: "Reply: Not interested", help: "Disqualified, with a reason; its emails stop.", permission: "outreach.handle_replies", from: (p) => at("warm")(p) || at("hot")(p), to: (p) => ({ ...p, lane: "disqualified" }), reasonList: "disqualify_reason", clear: ["reply_received"], ends: true, needsFlag: "reply_received" },
 
   // Warm
-  { key: "warm_nurture", label: "Nurture", help: "Interested, but later: to Nurture until the date.", permission: "outreach.handle_replies", from: at("warm"), to: (p) => ({ ...p, lane: "nurture" }), untilRequired: true },
-  { key: "warm_disqualify", label: "Disqualify", help: "Ends this journey, with a reason.", permission: "outreach.handle_replies", from: at("warm"), to: (p) => ({ ...p, lane: "disqualified" }), reasonList: "disqualify_reason", ends: true },
+  { key: "warm_nurture", label: "Nurture", help: "Interested, but later: to Nurture until the date.", permission: "outreach.handle_replies", from: at("warm"), to: (p) => ({ ...p, lane: "nurture" }), untilRequired: true , clear: ["reply_received"] , hiddenWithFlag: "reply_received" },
+  { key: "warm_disqualify", label: "Disqualify", help: "Ends this journey, with a reason.", permission: "outreach.handle_replies", from: at("warm"), to: (p) => ({ ...p, lane: "disqualified" }), reasonList: "disqualify_reason", ends: true , clear: ["reply_received"] , hiddenWithFlag: "reply_received" },
 
   // Hot: the call
   { key: "mark_sql", label: "Mark SQL", help: "Qualified on the call: hands over to Sales.", permission: "calls.do", from: at("hot"), to: () => ({ stage: "sql", lane: null }), clear: ["no_signer"], decision: { stage: "call", agrees: ["sql"] } },
   { key: "verification_pending", label: "Verification pending", help: "A gate still needs evidence after the call.", permission: "calls.do", from: at("hot"), to: (p) => ({ ...p, lane: "verification_pending" }), decision: { stage: "call", agrees: ["verification_pending"] } },
-  { key: "hot_nurture", label: "Not now", help: "To Nurture until the date.", permission: "calls.do", from: at("hot"), to: (p) => ({ ...p, lane: "nurture" }), untilRequired: true, decision: { stage: "call", agrees: ["not_now", "verification_pending"] } },
-  { key: "hot_disqualify", label: "Disqualify", help: "Ends this journey, with a reason.", permission: "calls.do", from: at("hot"), to: (p) => ({ ...p, lane: "disqualified" }), reasonList: "disqualify_reason", ends: true, decision: { stage: "call", agrees: ["not_now"] } },
+  { key: "hot_nurture", label: "Not now", help: "To Nurture until the date.", permission: "calls.do", from: at("hot"), to: (p) => ({ ...p, lane: "nurture" }), untilRequired: true, decision: { stage: "call", agrees: ["not_now", "verification_pending"] } , clear: ["reply_received"] },
+  { key: "hot_disqualify", label: "Disqualify", help: "Ends this journey, with a reason.", permission: "calls.do", from: at("hot"), to: (p) => ({ ...p, lane: "disqualified" }), reasonList: "disqualify_reason", ends: true, decision: { stage: "call", agrees: ["not_now"] } , clear: ["reply_received"] },
   { key: "vp_sql", label: "Mark SQL", help: "The evidence came in.", permission: "calls.do", from: inLane("verification_pending"), to: () => ({ stage: "sql", lane: null }), clear: ["no_signer"], decision: { stage: "call", agrees: ["sql"] } },
   { key: "vp_nurture", label: "Nurture", help: "To Nurture until the date.", permission: "calls.do", from: inLane("verification_pending"), to: (p) => ({ ...p, lane: "nurture" }), untilRequired: true },
   { key: "vp_disqualify", label: "Disqualify", help: "Ends this journey, with a reason.", permission: "calls.do", from: inLane("verification_pending"), to: (p) => ({ ...p, lane: "disqualified" }), reasonList: "disqualify_reason", ends: true },
@@ -121,13 +132,20 @@ export type EventDef = {
 /** Buyer events: they move a lead by themselves (rules 3, 4, 7, 9, 10). Outreach and bookings send them later. */
 export const EVENTS: EventDef[] = [
   { type: "email_sent", label: "First email delivered", from: at("target"), to: () => ({ stage: "contacted", lane: null }) },
-  { type: "reply_received", label: "Reply received", from: at("contacted"), to: (p) => p, set: ["reply_received"] },
+  { type: "reply_received", label: "Reply received", from: (p) => at("contacted")(p) || inLane("nurture")(p), to: (p) => p, set: ["reply_received"] },
+  // A reply to a custom step's own emails (the step after Contacted holds an interested lead, so Warm or Hot).
+  { type: "step_reply_received", label: "Reply received (to a step's emails)", from: (p) => at("warm")(p) || at("hot")(p), to: (p) => p, set: ["reply_received"] },
   { type: "unsubscribed", label: "Unsubscribed", from: (p) => !isClosed(p), to: (p) => ({ ...p, lane: "suppressed" }) },
   { type: "bounced", label: "Email bounced", from: (p) => !isClosed(p), to: (p) => ({ ...p, lane: "suppressed" }) },
   // Marked in lemlist (Interested / Not interested on a reply): the same outcome as the Reply buttons, done by lemlist.
   { type: "marked_interested", label: "Marked interested in lemlist", from: at("contacted"), to: () => ({ stage: "warm", lane: null }), clear: ["reply_received"] },
-  { type: "marked_not_interested", label: "Marked not interested in lemlist", from: (p) => at("contacted")(p) || at("warm")(p), to: (p) => ({ ...p, lane: "disqualified" }), clear: ["reply_received"] },
+  { type: "marked_not_interested", label: "Marked not interested in lemlist", from: (p) => at("contacted")(p) || at("warm")(p) || at("hot")(p), to: (p) => ({ ...p, lane: "disqualified" }), clear: ["reply_received"] },
+  // The sequence ended with no reply (the daily check, by the Target stage's "If nobody replies").
   { type: "sequence_finished", label: "Sequence finished, no reply", from: at("contacted"), to: (p) => ({ ...p, lane: "rested" }) },
+  { type: "no_reply_nurture", label: "No reply to the sequence: to Nurture", from: at("contacted"), to: (p) => ({ ...p, lane: "nurture" }) },
+  { type: "no_reply_watch", label: "No reply to the sequence: to Watch", from: at("contacted"), to: (p) => ({ ...p, lane: "watch" }) },
+  // The booking emails ran out (last reminder + one more wait) without a booking: to Nurture until the pipeline's date.
+  { type: "no_booking", label: "No booking after the reminders", from: at("warm"), to: (p) => ({ ...p, lane: "nurture" }) },
   { type: "booking_created", label: "Call booked", from: at("warm"), to: () => ({ stage: "hot", lane: null }), signerCheck: true },
   { type: "booking_cancelled", label: "Booking cancelled", from: at("hot"), to: () => ({ stage: "warm", lane: null }), clear: ["no_signer"] },
   { type: "no_show", label: "No-show", from: at("hot"), to: () => ({ stage: "warm", lane: null }), clear: ["no_signer"] },
@@ -147,6 +165,8 @@ export function moveLabel(key: string) {
   if (key === "open") return "Lead opened"
   if (key === "undo") return "Undo"
   if (key === "override") return "Override"
+  if (key === "pipeline_next") return "Next step"
+  if (key === "inbound") return "Inbound enquiry"
   if (key.startsWith("timer.")) return TIMERS[key.slice(6)] ?? key
   if (key.startsWith("event.")) return EVENTS.find((e) => e.type === key.slice(6))?.label ?? key
   return MOVES.find((m) => m.key === key)?.label ?? key

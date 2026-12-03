@@ -34,6 +34,13 @@ export class SchedulingController {
     return this.s.disconnect(me, requestIp(req))
   }
 
+  /** Who can be a co-host on a booking page (their calendars must be free too). */
+  @Get("co-hosts")
+  @RequirePermissions("records.view")
+  coHosts(@CurrentUser() me: RequestUser) {
+    return this.s.coHostChoices(me)
+  }
+
   @Get("event-types")
   @RequirePermissions("records.view")
   eventTypes(@CurrentUser() me: RequestUser) {
