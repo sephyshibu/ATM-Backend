@@ -4,6 +4,7 @@ import type { Person, Prisma } from "@prisma/client"
 import { AuditService } from "../audit/audit.service"
 import { badRequest, conflict, notFound } from "../common/errors"
 import type { RequestUser } from "../common/request-user"
+import { JobQueue } from "../jobs/job-queue.service"
 import { PrismaService } from "../prisma/prisma.service"
 import { archiveData, checkCountry, checkListCode, describe, emailOwner, listLabels, normaliseEmail, normaliseUrl, restoreData, showCountry } from "./records-common"
 import { CustomFieldsService, type CustomValues } from "./custom-fields.service"
@@ -29,6 +30,7 @@ export class PeopleService {
     private readonly audit: AuditService,
     private readonly customFields: CustomFieldsService,
     private readonly fieldRules: FieldRulesService,
+    private readonly queue: JobQueue,
   ) {}
 
   async list(archived: boolean, organisationId?: string) {
@@ -69,6 +71,11 @@ export class PeopleService {
       data.email = email
       // A new address hasn't been checked yet.
       if (email !== current?.email && dto.emailStatus === undefined) data.emailStatus = "unknown"
+      if (email !== current?.email) {
+        // lemlist's check was for the old address.
+        data.emailCheck = null
+        data.emailCheckedAt = null
+      }
     }
     if (dto.emailStatus !== undefined) data.emailStatus = dto.emailStatus
     const emailAfter = data.email !== undefined ? data.email : (current?.email ?? null)
@@ -154,6 +161,11 @@ export class PeopleService {
       if (!d.changed) return
       await tx.person.update({ where: { id }, data: { ...data, updatedById: me.id } })
       await this.audit.record({ actor: me, section: SECTION, action: `Changed ${nameOf({ firstName: (data.firstName as string) ?? p.firstName, lastName: (data.lastName as string) ?? p.lastName })}`, entityType: "person", entityId: id, before: d.before, after: d.after, ip }, tx)
+      // A changed email: lemlist sequences still running to the old address stop (they'd reach the wrong inbox).
+      if (p.email && data.email !== undefined && data.email !== p.email) {
+        const live = await tx.outreachSend.findMany({ where: { email: p.email, status: { in: ["queued", "pushed", "paused"] } }, select: { leadId: true }, distinct: ["leadId"] })
+        for (const s of live) await this.queue.enqueue("lemlist.stop_lead", { leadId: s.leadId, why: `the contact's email changed from ${p.email}` }, { db: tx, createdById: me.id, maxAttempts: 6 })
+      }
     })
     return this.get(id)
   }

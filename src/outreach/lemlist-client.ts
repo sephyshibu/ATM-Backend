@@ -54,7 +54,7 @@ export class LemlistClient {
     return next
   }
 
-  async call<T>(method: "GET" | "POST" | "PATCH" | "DELETE", path: string, body?: unknown, query?: Record<string, string | boolean | undefined>): Promise<T> {
+  async call<T>(method: "GET" | "POST" | "PATCH" | "PUT" | "DELETE", path: string, body?: unknown, query?: Record<string, string | boolean | undefined>): Promise<T> {
     const key = appConfig().lemlist.apiKey
     if (!key) throw new LemlistError(0, "lemlist isn't connected: add LEMLIST_API_KEY to the backend .env.")
     const qs = query ? new URLSearchParams(Object.entries(query).filter(([, v]) => v !== undefined).map(([k, v]): [string, string] => [k, String(v)])).toString() : ""

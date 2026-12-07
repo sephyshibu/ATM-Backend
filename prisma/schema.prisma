@@ -377,6 +377,10 @@ model Person {
   email          String?
   /// unknown | verified | invalid (lemlist will set it later)
   emailStatus    String    @default("unknown") @map("email_status")
+  /// lemlist's address check: deliverable | risky | undeliverable | unknown | pending | error (null: never checked).
+  emailCheck     String?   @map("email_check")
+  /// When the check finished (or, while pending, when it started).
+  emailCheckedAt DateTime? @map("email_checked_at")
   phone          String?
   linkedinUrl    String?   @map("linkedin_url")
   country        String?

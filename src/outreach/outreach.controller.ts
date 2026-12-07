@@ -1,10 +1,12 @@
-import { Body, Controller, Get, HttpCode, Param, ParseUUIDPipe, Post, Req } from "@nestjs/common"
+import { Body, Controller, Get, HttpCode, Param, ParseUUIDPipe, Post, Query, Req } from "@nestjs/common"
 import { Throttle } from "@nestjs/throttler"
 import { Transform } from "class-transformer"
 import { ArrayMaxSize, ArrayMinSize, IsArray, IsBoolean, IsIn, IsOptional, IsString, IsUUID, MaxLength } from "class-validator"
 
 import { CurrentUser, Public, RequirePermissions } from "../common/decorators"
 import { requestIp, type AppRequest, type RequestUser } from "../common/request-user"
+import { DeliverabilityService } from "./deliverability.service"
+import { EmailCheckService } from "./email-check.service"
 import { OutreachService } from "./outreach.service"
 
 const trim = ({ value }: { value: unknown }) => (typeof value === "string" ? value.trim() : value)
@@ -22,6 +24,8 @@ class PushOneDto {
 }
 class SenderDto {
   @IsString() @MaxLength(60) userId!: string
+  /** The one mailbox that sends (usm_…); empty: any of the user's mailboxes. */
+  @IsOptional() @IsString() @MaxLength(60) mailboxId?: string | null
 }
 class PauseDto {
   @IsBoolean() paused!: boolean
@@ -37,7 +41,27 @@ class StopDto {
 
 @Controller("outreach")
 export class OutreachController {
-  constructor(private readonly o: OutreachService) {}
+  constructor(
+    private readonly o: OutreachService,
+    private readonly deliverability: DeliverabilityService,
+    private readonly emailCheck: EmailCheckService,
+  ) {}
+
+  /** "Check email" on a contact: lemlist verifies the address (deliverable, risky or undeliverable). Uses credits. */
+  @Post("people/:id/check-email")
+  @RequirePermissions("records.edit")
+  @Throttle({ default: { limit: 20, ttl: 60_000 } })
+  checkEmail(@Param("id", ParseUUIDPipe) id: string, @CurrentUser() me: RequestUser, @Req() req: AppRequest) {
+    return this.emailCheck.checkNow(id, me, requestIp(req))
+  }
+
+  /** Sending domain health: SPF, DKIM, DMARC, MX and the lemlist mailbox (connected, warm-up). Read-only lookups. */
+  @Get("deliverability")
+  @RequirePermissions("settings.view")
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
+  health(@Query("domain") domain?: string) {
+    return this.deliverability.check(typeof domain === "string" ? domain.slice(0, 253) : null)
+  }
 
   @Get("status")
   @RequirePermissions("settings.view")
@@ -48,7 +72,7 @@ export class OutreachController {
   @Post("sender")
   @RequirePermissions("settings.edit")
   sender(@Body() dto: SenderDto, @CurrentUser() me: RequestUser, @Req() req: AppRequest) {
-    return this.o.setSender(dto.userId, me, requestIp(req))
+    return this.o.setSender(dto.userId, dto.mailboxId || null, me, requestIp(req))
   }
 
   @Post("webhook")

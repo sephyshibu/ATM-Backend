@@ -10,6 +10,7 @@ import { PrismaService } from "../prisma/prisma.service"
 import { usdShort } from "../records/lenient"
 import { checkText, fill, joinAnd, MERGE_FIELDS, type MergeValues } from "./merge"
 import type { CreateTemplateDto, SaveDraftDto, SetRuleDto, TemplateKind, TemplateWordingDto } from "./templates.dto"
+import { checkContent } from "./content-check"
 
 // Email templates (Step 8).
 //   - A template is a 7-step sequence (subject, body, days to wait) or the booking emails (email 1, reminder).
@@ -448,6 +449,8 @@ export class TemplatesService {
         tried: r.tried,
         steps: rendered.steps.map((s, i) => ({ ...s, delayDays: kind === "booking" && i === 1 ? reminderDays : s.delayDays, delayUnit: kind === "booking" ? "working days" : "days" })),
         warnings,
+        // The content check on exactly what this brand would get (and the HTML lemlist is given).
+        check: checkContent(rendered.steps, { booking: kind === "booking" }),
       })
     }
     return { contact: v.contact, touchOne: v.touchOne, results: out }
@@ -488,6 +491,6 @@ export class TemplatesService {
     const steps = dto.steps.map((s) => ({ subject: s.subject ?? "", body: s.body ?? "", delayDays: s.delayDays ?? 0 }))
     const r = this.render(kind, steps, (dto.openingFallback ?? "").trim(), v.values)
     const problems = steps.flatMap((s, i) => [...checkText(s.subject), ...checkText(s.body)].map((p) => `${kind === "booking" ? BOOKING_STEPS[i] : `Email ${i + 1}`}: ${p}`))
-    return { contact: v.contact, touchOne: v.touchOne, steps: r.steps, missing: r.missing, usedFallbackOpening: r.usedFallbackOpening, problems }
+    return { contact: v.contact, touchOne: v.touchOne, steps: r.steps, missing: r.missing, usedFallbackOpening: r.usedFallbackOpening, problems, check: checkContent(r.steps, { booking: kind === "booking" }) }
   }
 }

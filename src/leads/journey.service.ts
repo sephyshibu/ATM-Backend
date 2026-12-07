@@ -182,7 +182,7 @@ export class JourneyService {
     const warnings: string[] = []
     const b = await db.brand.findUnique({
       where: { id: l.brandId },
-      select: { ...brandSelect, people: { where: { removedAt: null, person: { archivedAt: null } }, select: { isPrimary: true, person: { select: { id: true, firstName: true, lastName: true, email: true, emailStatus: true, linkedinUrl: true, buyingRoleCode: true } } } } },
+      select: { ...brandSelect, people: { where: { removedAt: null, person: { archivedAt: null } }, select: { isPrimary: true, person: { select: { id: true, firstName: true, lastName: true, email: true, emailStatus: true, emailCheck: true, linkedinUrl: true, buyingRoleCode: true } } } } },
     })
     if (!b) return { blockers: ["The brand wasn't found."], warnings }
     if (b.archivedAt) blockers.push("The brand is archived.")
@@ -194,7 +194,9 @@ export class JourneyService {
     else {
       const name = `${contact.firstName} ${contact.lastName}`.trim()
       if (!contact.email) blockers.push(`Add ${name}'s email.`)
-      else if (contact.emailStatus !== "verified") blockers.push(`Verify ${name}'s email (${contact.email}).`)
+      else if (contact.emailCheck === "undeliverable") blockers.push(`lemlist's check says ${contact.email} is undeliverable: fix ${name}'s email.`)
+      else if (contact.emailStatus !== "verified" && contact.emailCheck !== "deliverable" && contact.emailCheck !== "risky") blockers.push(`Verify ${name}'s email (${contact.email}): use Check email on the contact.`)
+      else if (contact.emailCheck === "risky") warnings.push(`lemlist rated ${contact.email} risky (it may bounce).`)
       // LinkedIn: needed for Target only when Settings → Fields makes "LinkedIn profile" required for people.
       if (!contact.linkedinUrl) {
         const rule = await db.fieldRule.findFirst({ where: { entity: "person", key: "linkedin" } })

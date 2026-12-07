@@ -12,7 +12,9 @@ import { WorkTimeService } from "../jobs/work-time.service"
 import { JourneyService } from "../leads/journey.service"
 import { PrismaService } from "../prisma/prisma.service"
 import { bookingVariant, parseVariant, type StageAction } from "../pipelines/pipeline-rules"
+import { toEmailHtml } from "../templates/content-check"
 import { TemplatesService } from "../templates/templates.service"
+import { EmailCheckPending, EmailCheckService } from "./email-check.service"
 import { LemlistClient, LemlistError } from "./lemlist-client"
 
 // The lemlist connection (Step 9). lemlist only sends; the CRM keeps the contacts, the wording and the journey.
@@ -46,6 +48,9 @@ import { LemlistClient, LemlistError } from "./lemlist-client"
 const SECTION = "Outreach"
 const PAUSE_KEY = "outreach.paused"
 const SENDER_KEY = "lemlist.sender"
+/** The CRM's sender: a lemlist user and, when picked, the one mailbox that sends (null: any of theirs). */
+type Sender = { userId: string; name: string; email: string; mailboxId?: string | null; mailboxEmail?: string | null }
+type Mailbox = { id: string; email: string; provider: string | null; status: string | null }
 const HOOK_KEY = "lemlist.hook"
 export const AUTO_KEY = "outreach.auto"
 const BOOKING_AUTO_KEY = "outreach.booking_auto"
@@ -89,13 +94,8 @@ const isAt = (kind: Kind, l: { stage: string; lane: string | null }) => (kind ==
 const KIND_WORDS: Record<Kind, string> = { sequence: "outreach", booking: "booking emails", nurture: "nurture emails", step: "step emails" }
 const AUTO_LABEL = "System (send automatically)"
 
-const escapeHtml = (s: string) => s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!)
-/** Plain text → simple email HTML: paragraphs on blank lines, <br> on single line breaks. */
-const toHtml = (text: string) =>
-  text
-    .split(/\n{2,}/)
-    .map((p) => `<p>${escapeHtml(p).replace(/\n/g, "<br>")}</p>`)
-    .join("")
+/** Plain text → simple email HTML (the same function the content check shows, so what's checked is what's sent). */
+const toHtml = toEmailHtml
 
 const EVENT_LABEL: Record<string, string> = {
   emailsSent: "Email sent",
@@ -128,18 +128,19 @@ export class OutreachService implements OnModuleInit {
     private readonly journey: JourneyService,
     private readonly templates: TemplatesService,
     private readonly lemlist: LemlistClient,
+    private readonly emailCheck: EmailCheckService,
   ) {}
 
   onModuleInit() {
     this.queue.register("lemlist.push", "Send a lead to lemlist", (p) => this.pushJob(String(p.sendId ?? "")))
     this.queue.register("lemlist.event", "Apply a lemlist event", (p) => this.eventJob(String(p.eventId ?? "")))
     this.queue.register("lemlist.pause_company", "Pause a company's leads in lemlist", (p) => this.pauseCompanyJob(String(p.organisationId ?? "")))
-    this.queue.register("lemlist.auto_push", "Send a lead that reached Target to lemlist", (p) => this.autoPushJob(String(p.leadId ?? ""), "sequence", p.manual === true))
-    this.queue.register("lemlist.booking_push", "Send the booking emails to an interested lead", (p) => this.autoPushJob(String(p.leadId ?? ""), "booking"))
-    this.queue.register("lemlist.nurture_push", "Send the nurture emails to a lead moved to Nurture", (p) => this.autoPushJob(String(p.leadId ?? ""), "nurture"))
+    this.queue.register("lemlist.auto_push", "Send a lead that reached Target to lemlist", (p) => this.autoPushJob(String(p.leadId ?? ""), "sequence", p.manual === true, null, Number(p.waits ?? 0)))
+    this.queue.register("lemlist.booking_push", "Send the booking emails to an interested lead", (p) => this.autoPushJob(String(p.leadId ?? ""), "booking", p.manual === true, null, Number(p.waits ?? 0)))
+    this.queue.register("lemlist.nurture_push", "Send the nurture emails to a lead moved to Nurture", (p) => this.autoPushJob(String(p.leadId ?? ""), "nurture", p.manual === true, null, Number(p.waits ?? 0)))
     this.queue.register("lemlist.no_booking_check", "Move leads that didn't book after the reminders to Nurture", () => this.noBookingCheck())
     this.queue.addSchedule({ name: "lemlist.no_booking_check", label: "Daily check: no booking after the reminders", timeSetting: "jobs.lanes_tick_time", defaultTime: "06:00" })
-    this.queue.register("lemlist.step_push", "Send a pipeline step's email sequence", (p) => this.autoPushJob(String(p.leadId ?? ""), "step", false, String(p.stageId ?? "")))
+    this.queue.register("lemlist.step_push", "Send a pipeline step's email sequence", (p) => this.autoPushJob(String(p.leadId ?? ""), "step", p.manual === true, String(p.stageId ?? ""), Number(p.waits ?? 0)))
     this.queue.register("lemlist.no_reply_check", "Move leads whose sequence got no reply (the Target stage's rule)", () => this.noReplyCheck())
     this.queue.addSchedule({ name: "lemlist.no_reply_check", label: "Daily check: no reply after the sequence", timeSetting: "jobs.lanes_tick_time", defaultTime: "06:00" })
     this.queue.register("lemlist.stop_lead", "Stop a lead's lemlist emails", (p) => this.stopLeadJob(String(p.leadId ?? ""), String(p.why ?? "")))
@@ -169,18 +170,20 @@ export class OutreachService implements OnModuleInit {
       this.state<{ paused: boolean; at: string; by: string }>(PAUSE_KEY),
       this.state<{ on: boolean; at: string; by: string }>(AUTO_KEY),
       this.state<{ on: boolean; at: string; by: string }>(BOOKING_AUTO_KEY),
-      this.state<{ userId: string; name: string; email: string }>(SENDER_KEY),
+      this.state<Sender>(SENDER_KEY),
       this.state<{ id: string; targetUrl: string; createdAt: string }>(HOOK_KEY),
       this.prisma.lemlistCampaign.findMany({ orderBy: { createdAt: "desc" }, take: 50 }),
       this.prisma.outreachSend.groupBy({ by: ["status"], _count: true }),
       this.prisma.lemlistEvent.findMany({ orderBy: { receivedAt: "desc" }, take: 30 }),
     ])
-    let team: { name: string; users: { userId: string; name: string; email: string }[] } | null = null
+    let team: { name: string; users: { userId: string; name: string; email: string; mailboxes: Mailbox[] }[] } | null = null
     let connectionError: string | null = null
     if (this.lemlist.configured) {
       try {
         const t = await this.lemlist.call<{ name?: string; users?: { userId: string; name?: string; email?: string }[] }>("GET", "/team", undefined, { version: "v2" })
-        team = { name: t.name ?? "lemlist", users: (t.users ?? []).map((u) => ({ userId: u.userId, name: u.name ?? u.email ?? u.userId, email: u.email ?? "" })) }
+        const users = []
+        for (const u of t.users ?? []) users.push({ userId: u.userId, name: u.name ?? u.email ?? u.userId, email: u.email ?? "", mailboxes: await this.mailboxesOf(u.userId) })
+        team = { name: t.name ?? "lemlist", users }
       } catch (e) {
         connectionError = e instanceof Error ? e.message : String(e)
       }
@@ -202,17 +205,52 @@ export class OutreachService implements OnModuleInit {
     }
   }
 
-  /** The lemlist user whose mailbox sends ATM's campaigns. */
-  async setSender(userId: string, me: RequestUser, ip: string | null) {
+  /** A lemlist user's connected mailboxes (the addresses that can send). Empty when lemlist doesn't say. */
+  private async mailboxesOf(userId: string): Promise<Mailbox[]> {
+    try {
+      const u = await this.lemlist.call<{ mailboxes?: { _id: string; email?: string; provider?: string; status?: string }[] }>("GET", `/users/${encodeURIComponent(userId)}`)
+      return (u.mailboxes ?? []).filter((m) => m._id && m.email).map((m) => ({ id: m._id, email: m.email!, provider: m.provider ?? null, status: m.status ?? null }))
+    } catch {
+      return []
+    }
+  }
+
+  /**
+   * The lemlist user, and the one mailbox of theirs, that send ATM's campaigns. Without a mailbox lemlist uses every
+   * healthy mailbox of the user. Saving also switches the CRM's own campaigns ([ATM CRM] …) to it; nobody else's.
+   */
+  async setSender(userId: string, mailboxId: string | null, me: RequestUser, ip: string | null) {
     const t = await this.lemlist.call<{ users?: { userId: string; name?: string; email?: string }[] }>("GET", "/team", undefined, { version: "v2" })
     const u = (t.users ?? []).find((x) => x.userId === userId)
     if (!u) throw badRequest("That person isn't in your lemlist team.")
-    const value = { userId: u.userId, name: u.name ?? u.email ?? u.userId, email: u.email ?? "" }
+    let mailbox: Mailbox | null = null
+    if (mailboxId) {
+      mailbox = (await this.mailboxesOf(u.userId)).find((m) => m.id === mailboxId) ?? null
+      if (!mailbox) throw badRequest("That mailbox isn't connected to this person in lemlist.")
+    }
+    const value: Sender = { userId: u.userId, name: u.name ?? u.email ?? u.userId, email: u.email ?? "", mailboxId: mailbox?.id ?? null, mailboxEmail: mailbox?.email ?? null }
     await this.prisma.$transaction(async (tx) => {
       await this.setState(tx, SENDER_KEY, value, me.email)
-      await this.audit.record({ actor: me, section: SECTION, action: `Set the lemlist sender to ${value.name} (${value.email})`, entityType: "integration", entityId: SENDER_KEY, ip }, tx)
+      await this.audit.record({ actor: me, section: SECTION, action: `Set the lemlist sender to ${value.name}${value.mailboxEmail ? `, sending from ${value.mailboxEmail}` : " (any of their mailboxes)"}`, entityType: "integration", entityId: SENDER_KEY, ip }, tx)
     })
-    return this.status()
+    // The CRM's existing campaigns follow (each one's sender pool is replaced; contacted leads keep theirs in lemlist).
+    const camps = await this.prisma.lemlistCampaign.findMany({ where: { state: { in: ["ready", "paused", "needs_launch"] } } })
+    const failed: string[] = []
+    for (const c of camps) {
+      try {
+        await this.applySender(c.lemlistCampaignId, value)
+      } catch (e) {
+        if (e instanceof LemlistError && e.status === 404) continue
+        failed.push(`${c.name}: ${e instanceof Error ? e.message : String(e)}`)
+      }
+    }
+    return { ...(await this.status()), switched: camps.length - failed.length, failed }
+  }
+
+  /** Puts the sender (and their chosen mailbox) on a campaign: lemlist's sender pool, replaced. */
+  private async applySender(lemlistCampaignId: string, sender: Sender) {
+    if (sender.mailboxId) await this.lemlist.call("PUT", `/campaigns/${encodeURIComponent(lemlistCampaignId)}/senders`, { senders: [{ userId: sender.userId, channels: [{ type: "email", id: sender.mailboxId }] }] })
+    else await this.lemlist.call("PATCH", `/campaigns/${encodeURIComponent(lemlistCampaignId)}`, { sendUserIds: [sender.userId] })
   }
 
   /** Registers (or re-registers) the webhook in lemlist, with the shared secret. */
@@ -317,7 +355,20 @@ export class OutreachService implements OnModuleInit {
   /** Checks a lead can go, saves exactly what will be sent, and queues it. Returns the send. */
   async push(leadId: string, me: RequestUser, ip: string | null, kind: Kind = "sequence") {
     if (!me.permissions.has("outreach.approve_batch")) throw forbidden("Your roles don't allow sending to lemlist.")
-    return (await this.pushIn(leadId, me, ip, kind)).send
+    try {
+      return (await this.pushIn(leadId, me, ip, kind)).send
+    } catch (e) {
+      // Waiting for the email check: not an error. The send is queued to go by itself once the check passes.
+      if (!(e instanceof EmailCheckPending)) throw e
+      await this.retryAfterCheck(leadId, kind, true, null, 0, me.id)
+      return { waiting: true, message: e.message }
+    }
+  }
+
+  /** The job that sends `kind` for a lead, again in a minute: a send waiting for its email check. */
+  private async retryAfterCheck(leadId: string, kind: Kind, manual: boolean, stageId: string | null, waits: number, createdById: string | null = null) {
+    const job = kind === "booking" ? "lemlist.booking_push" : kind === "nurture" ? "lemlist.nurture_push" : kind === "step" ? "lemlist.step_push" : "lemlist.auto_push"
+    await this.queue.enqueue(job, { leadId, manual, waits: waits + 1, ...(stageId ? { stageId } : {}) }, { runAt: new Date(Date.now() + 60_000), maxAttempts: 3, createdById })
   }
 
   /** The push itself. `me` is null when "Send automatically" sends it. `already` = it was in lemlist (or queued) before. */
@@ -347,15 +398,33 @@ export class OutreachService implements OnModuleInit {
     const email = p.contact.email!.trim().toLowerCase()
     // One email, one brand: never sent for a second brand, whatever the campaign (another contact may hold the same
     // email from before this rule, or the email was sent for a brand it has since left).
-    const sentElsewhere = await this.prisma.outreachSend.findFirst({ where: { email, brandId: { not: lead.brandId }, status: { in: ["queued", "pushed", "paused"] } }, orderBy: { createdAt: "asc" } })
+    // Sends for another brand count only while that brand still has a live contact with this email: once the email is
+    // changed or the contact unlinked there, the address is free for this brand.
+    const sentFor = await this.prisma.outreachSend.findMany({ where: { email, brandId: { not: lead.brandId }, status: { in: ["queued", "pushed", "paused"] } }, orderBy: { createdAt: "asc" }, select: { brandId: true } })
+    const stillHeld = sentFor.length ? await this.prisma.brand.findFirst({ where: { id: { in: sentFor.map((x) => x.brandId) }, archivedAt: null, people: { some: { removedAt: null, person: { email, archivedAt: null } } } }, select: { id: true } }) : null
+    const sentElsewhere = stillHeld ? { brandId: stillHeld.id } : null
     const onElsewhere = sentElsewhere ? null : await this.prisma.person.findFirst({ where: { email, archivedAt: null, id: { not: p.contact.id }, brands: { some: { removedAt: null, brandId: { not: lead.brandId }, brand: { archivedAt: null } } } }, select: { firstName: true, lastName: true, brands: { where: { removedAt: null, brand: { archivedAt: null } }, select: { brand: { select: { name: true } } }, take: 1 } } })
     if (sentElsewhere || onElsewhere) {
       const where = sentElsewhere ? `was already sent to lemlist for ${(await this.prisma.brand.findUnique({ where: { id: sentElsewhere.brandId }, select: { name: true } }))?.name ?? "another brand"}` : `is also the email of ${`${onElsewhere!.firstName} ${onElsewhere!.lastName}`.trim()} on ${onElsewhere!.brands[0]?.brand.name ?? "another brand"}`
       throw badRequest(`${email} ${where}. One email can only be on one brand, so it isn't sent for ${lead.brand.name}. Give this contact their own email.`)
     }
+    // The address check (lemlist): undeliverable is never sent; without a fresh result, the send waits for one.
+    const checked = await this.emailCheck.gate(p.contact.id)
+    if (checked.state === "undeliverable") throw badRequest(`lemlist's check says ${email} is undeliverable, so nothing is sent to it. Fix ${p.contact.name}'s email, then use Check email on the contact.`)
+    if (checked.state === "pending") throw new EmailCheckPending(`Checking ${email} with lemlist first (usually a minute or two); it's sent by itself once the check passes.`)
     // One email can be in several campaigns (an Entry brand and an Expansion brand get different templates), but
     // never twice in the same campaign: lemlist keeps one lead per email per campaign.
-    const twin = await this.prisma.outreachSend.findFirst({ where: { email, kind: rowKind, templateVersionId: p.versionId, variant, leadId: { not: leadId }, status: { in: ["queued", "pushed", "paused"] } }, orderBy: { createdAt: "asc" } })
+    // A twin doesn't count when its campaign was deleted or archived in lemlist (the lead is no longer in it), or when
+    // its brand's contact no longer has this email (changed or unlinked there).
+    const twins = await this.prisma.outreachSend.findMany({ where: { email, kind: rowKind, templateVersionId: p.versionId, variant, leadId: { not: leadId }, status: { in: ["queued", "pushed", "paused"] } }, orderBy: { createdAt: "asc" } })
+    let twin: (typeof twins)[number] | null = null
+    for (const t of twins) {
+      const held = await this.prisma.brand.findFirst({ where: { id: t.brandId, archivedAt: null, people: { some: { removedAt: null, person: { email, archivedAt: null } } } }, select: { id: true } })
+      if (!held) continue
+      if (t.lemlistCampaignId && (await this.retireIfGone(t.lemlistCampaignId))) continue
+      twin = t
+      break
+    }
     if (twin) {
       const other = await this.prisma.brand.findUnique({ where: { id: twin.brandId }, select: { name: true } })
       throw badRequest(`${email} is already in the campaign ${campaignName(kind, p.templateName, p.version, variant)} (sent for ${other?.name ?? "another brand"}), so it isn't added again.`)
@@ -372,7 +441,7 @@ export class OutreachService implements OnModuleInit {
       const data = { brandId: lead.brandId, personId: p.contact.id, email, variant, templateVersionId: p.versionId, templateName: p.templateName, version: p.version, variables, status: "queued", error: null }
       const row = existing ? await tx.outreachSend.update({ where: { id: existing.id }, data }) : await tx.outreachSend.create({ data: { ...data, leadId, kind: rowKind, createdById: me?.id ?? null } })
       await this.queue.enqueue("lemlist.push", { sendId: row.id }, { db: tx, createdById: me?.id ?? null, maxAttempts: 6 })
-      await this.audit.record({ actor: me ?? { label: AUTO_LABEL }, section: SECTION, action: `${lead.brand.name}: ${kind === "sequence" ? "sent to lemlist" : `${KIND_WORDS[kind]} sent to lemlist`} (${p.templateName} v${p.version})`, entityType: "lead", entityId: leadId, after: `To ${p.contact.name} <${email}>${p.usedFallbackOpening ? "\nNo verified touch-one: back-up opening line used." : ""}`, ip }, tx)
+      await this.audit.record({ actor: me ?? { label: AUTO_LABEL }, section: SECTION, action: `${lead.brand.name}: ${kind === "sequence" ? "sent to lemlist" : `${KIND_WORDS[kind]} sent to lemlist`} (${p.templateName} v${p.version})`, entityType: "lead", entityId: leadId, after: `To ${p.contact.name} <${email}>${p.usedFallbackOpening ? "\nNo verified touch-one: back-up opening line used." : ""}${checked.note ? `\n${checked.note}` : ""}`, ip }, tx)
       return row
     })
     return { send: this.sendView(send), already: false, campaign: campaignName(kind, p.templateName, p.version, variant) }
@@ -387,6 +456,7 @@ export class OutreachService implements OnModuleInit {
         const r = await this.pushIn(id, me, ip)
         results.push({ leadId: id, ok: true, already: r.already, campaign: r.campaign, message: r.already ? "Already sent." : "" })
       } catch (e) {
+        if (e instanceof EmailCheckPending) await this.retryAfterCheck(id, "sequence", true, null, 0, me.id)
         results.push({ leadId: id, ok: false, already: false, campaign: null, message: e instanceof Error ? e.message : String(e) })
       }
     }
@@ -396,7 +466,7 @@ export class OutreachService implements OnModuleInit {
   }
 
   /** Queued by the journey: a lead reached Target ("sequence"), or its reply was marked Interested ("booking"). */
-  private async autoPushJob(leadId: string, kind: Kind, manual = false, stageId: string | null = null) {
+  private async autoPushJob(leadId: string, kind: Kind, manual = false, stageId: string | null = null, waits = 0) {
     const lead = await this.prisma.lead.findUnique({ where: { id: leadId }, include: { brand: { select: { name: true } } } })
     if (!lead) return "Gone."
     // A step's sequence: only while the lead is still at that step (the 5 minutes' grace lets a mistaken move be undone).
@@ -408,6 +478,11 @@ export class OutreachService implements OnModuleInit {
       const r = await this.pushIn(leadId, null, null, kind, stageId)
       return r.already ? `${lead.brand.name}: ${what} already sent.` : `${lead.brand.name}: ${what} queued for lemlist.`
     } catch (e) {
+      // The email check is still running: try again in a minute (for up to about 20 minutes).
+      if (e instanceof EmailCheckPending && waits < 20) {
+        await this.retryAfterCheck(leadId, kind, manual, stageId, waits)
+        return `${lead.brand.name}: waiting for the email check (${waits + 1}).`
+      }
       const message = e instanceof Error ? e.message : String(e)
       // Not a job failure: nothing to retry until someone fixes the lead. Logged so it shows on the brand's history.
       await this.audit.record({ actor: { label: AUTO_LABEL }, section: SECTION, action: `${lead.brand.name}: ${what} not sent to lemlist automatically`, entityType: "lead", entityId: leadId, reason: message, ip: null })
@@ -533,14 +608,7 @@ export class OutreachService implements OnModuleInit {
     let c = await this.prisma.lemlistCampaign.findUnique({ where: { templateVersionId_variant: { templateVersionId: versionId, variant } } })
     // Deleted or archived in lemlist: the CRM stops using it (the row is kept, renamed out of the way, so its old events
     // still match) and makes a fresh campaign for this template.
-    if (c && c.state !== "creating") {
-      const gone = await this.campaignGone(c.lemlistCampaignId)
-      if (gone) {
-        await this.prisma.lemlistCampaign.update({ where: { id: c.id }, data: { variant: `${c.variant}~${gone}-${Date.now()}`, state: gone } })
-        this.log.log(`${c.name} was ${gone} in lemlist; a new campaign is made for its template.`)
-        c = null
-      }
-    }
+    if (c && c.state !== "creating" && (await this.retireIfGone(c.lemlistCampaignId))) c = null
     if (!c) {
       // Made without auto-review: it's switched on below (autoReviewOn), where lemlist's tracking rule can be met.
       const made = await this.lemlist.call<{ _id: string; sequenceId?: string }>("POST", "/campaigns", { name, timezone: await this.workTime.timezone() })
@@ -558,8 +626,9 @@ export class OutreachService implements OnModuleInit {
       await this.lemlist.call("POST", `/sequences/${encodeURIComponent(sequenceId)}/steps`, { type: "email", subject: `{{atm_subject_${i + 1}}}`, message: `{{atm_body_${i + 1}}}`, delay: i === 0 ? 0 : Math.max(1, delays[i] ?? 1) })
       await this.prisma.lemlistCampaign.update({ where: { id: c.id }, data: { stepsAdded: i + 1, sequenceId } })
     }
-    const sender = await this.state<{ userId: string }>(SENDER_KEY)
-    await this.lemlist.call("PATCH", `/campaigns/${encodeURIComponent(c.lemlistCampaignId)}`, { stopOnEmailReplied: true, ...(sender ? { sendUserIds: [sender.userId] } : {}) })
+    const sender = await this.state<Sender>(SENDER_KEY)
+    await this.lemlist.call("PATCH", `/campaigns/${encodeURIComponent(c.lemlistCampaignId)}`, { stopOnEmailReplied: true })
+    if (sender) await this.applySender(c.lemlistCampaignId, sender)
     await this.autoReviewOn(c.lemlistCampaignId, c.name)
     // Not launched here: lemlist launches a campaign once it has leads (see launch()).
     return this.prisma.lemlistCampaign.update({ where: { id: c.id }, data: { state: "ready", sequenceId, stepsAdded: STEPS } })
@@ -582,6 +651,23 @@ export class OutreachService implements OnModuleInit {
       this.log.log(`${name}: open and click tracking turned off (no custom tracking domain in lemlist), so leads are sent automatically.`)
       return true
     }
+  }
+
+  /**
+   * A CRM campaign deleted or archived in lemlist: the CRM stops using it (the row is kept, renamed out of the way, so
+   * its old events still match; a new campaign is made for its template next time) and its sends are marked stopped.
+   * True when it's gone.
+   */
+  private async retireIfGone(lemlistCampaignId: string) {
+    const gone = await this.campaignGone(lemlistCampaignId)
+    if (!gone) return false
+    const c = await this.prisma.lemlistCampaign.findUnique({ where: { lemlistCampaignId } })
+    if (c && !c.variant.includes("~")) {
+      await this.prisma.lemlistCampaign.update({ where: { id: c.id }, data: { variant: `${c.variant}~${gone}-${Date.now()}`, state: gone } })
+      this.log.log(`${c.name} was ${gone} in lemlist; a new campaign is made for its template.`)
+    }
+    await this.prisma.outreachSend.updateMany({ where: { lemlistCampaignId, status: { in: ["pushed", "paused"] } }, data: { status: "paused", pausedAt: new Date(), error: `Stopped: the campaign was ${gone} in lemlist.` } })
+    return true
   }
 
   /** "deleted" (lemlist doesn't know it) or "archived", or null while the campaign is usable. */
@@ -771,7 +857,7 @@ export class OutreachService implements OnModuleInit {
       } catch (err) {
         outcome = `Recorded (no move: ${err instanceof Error ? err.message : String(err)})`
       }
-      if (move === "bounced" && send.personId) await this.prisma.person.update({ where: { id: send.personId }, data: { emailStatus: "bounced" } }).catch(() => undefined)
+      if (move === "bounced" && send.personId) await this.prisma.person.update({ where: { id: send.personId }, data: { emailStatus: "bounced", emailCheck: "undeliverable", emailCheckedAt: new Date() } }).catch(() => undefined)
     }
     await this.prisma.lemlistEvent.update({ where: { id: e.id }, data: { status: "done", outcome: outcome.slice(0, 500), sendId: send.id, leadId: send.leadId, brandId: send.brandId, processedAt: new Date() } })
     return outcome
