@@ -131,7 +131,7 @@ export type EventDef = {
 
 /** Buyer events: they move a lead by themselves (rules 3, 4, 7, 9, 10). Outreach and bookings send them later. */
 export const EVENTS: EventDef[] = [
-  { type: "email_sent", label: "First email delivered", from: at("target"), to: () => ({ stage: "contacted", lane: null }) },
+  { type: "email_sent", label: "First touch (email delivered or LinkedIn request sent)", from: at("target"), to: () => ({ stage: "contacted", lane: null }) },
   { type: "reply_received", label: "Reply received", from: (p) => at("contacted")(p) || inLane("nurture")(p), to: (p) => p, set: ["reply_received"] },
   // A reply to a custom step's own emails (the step after Contacted holds an interested lead, so Warm or Hot).
   { type: "step_reply_received", label: "Reply received (to a step's emails)", from: (p) => at("warm")(p) || at("hot")(p), to: (p) => p, set: ["reply_received"] },

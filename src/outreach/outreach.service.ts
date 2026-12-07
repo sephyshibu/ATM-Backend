@@ -113,7 +113,21 @@ const EVENT_LABEL: Record<string, string> = {
   paused: "Paused",
   resumed: "Resumed",
   skipped: "Skipped",
+  linkedinVisitDone: "LinkedIn profile visited",
+  linkedinVisitFailed: "LinkedIn visit failed",
+  linkedinInviteDone: "LinkedIn request sent",
+  linkedinInviteFailed: "LinkedIn request failed",
+  linkedinInviteAccepted: "Connected on LinkedIn",
+  linkedinSent: "LinkedIn message sent",
+  linkedinSendFailed: "LinkedIn message failed",
+  linkedinOpened: "LinkedIn message seen",
+  linkedinReplied: "Replied on LinkedIn",
+  linkedinInterested: "Marked interested (LinkedIn)",
+  linkedinNotInterested: "Marked not interested (LinkedIn)",
+  linkedinWithdrawInvitationDone: "LinkedIn request withdrawn",
 }
+/** lemlist events that are a first touch: the lead moves from Target to Contacted on whichever comes first. */
+const FIRST_TOUCH = ["emailsSent", "linkedinInviteDone", "linkedinSent"]
 export const eventLabel = (type: string) => EVENT_LABEL[type] ?? type
 
 @Injectable()
@@ -238,7 +252,8 @@ export class OutreachService implements OnModuleInit {
     const failed: string[] = []
     for (const c of camps) {
       try {
-        await this.applySender(c.lemlistCampaignId, value)
+        const v = await this.prisma.emailTemplateVersion.findUnique({ where: { id: c.templateVersionId }, select: { steps: true } })
+        await this.applySender(c.lemlistCampaignId, value, !c.variant.startsWith("r") && ((v?.steps ?? []) as { channel?: string }[]).some((x) => (x.channel ?? "email") !== "email"))
       } catch (e) {
         if (e instanceof LemlistError && e.status === 404) continue
         failed.push(`${c.name}: ${e instanceof Error ? e.message : String(e)}`)
@@ -248,8 +263,9 @@ export class OutreachService implements OnModuleInit {
   }
 
   /** Puts the sender (and their chosen mailbox) on a campaign: lemlist's sender pool, replaced. */
-  private async applySender(lemlistCampaignId: string, sender: Sender) {
-    if (sender.mailboxId) await this.lemlist.call("PUT", `/campaigns/${encodeURIComponent(lemlistCampaignId)}/senders`, { senders: [{ userId: sender.userId, channels: [{ type: "email", id: sender.mailboxId }] }] })
+  private async applySender(lemlistCampaignId: string, sender: Sender, linkedin = false) {
+    // With LinkedIn steps, the sender's LinkedIn account sends them (lemlist picks it: no id for LinkedIn).
+    if (sender.mailboxId) await this.lemlist.call("PUT", `/campaigns/${encodeURIComponent(lemlistCampaignId)}/senders`, { senders: [{ userId: sender.userId, channels: [{ type: "email", id: sender.mailboxId }, ...(linkedin ? [{ type: "linkedin" }] : [])] }] })
     else await this.lemlist.call("PATCH", `/campaigns/${encodeURIComponent(lemlistCampaignId)}`, { sendUserIds: [sender.userId] })
   }
 
@@ -434,14 +450,18 @@ export class OutreachService implements OnModuleInit {
     const rule = parseVariant(variant)
     const steps = rule ? [p.steps[0], ...Array.from({ length: rule.reminders }, () => p.steps[1] ?? p.steps[0])] : p.steps
     steps.forEach((s, i) => {
-      variables[`atm_subject_${i + 1}`] = s.subject
-      variables[`atm_body_${i + 1}`] = toHtml(s.body)
+      // Emails: subject and simple HTML. LinkedIn: plain text (a request's note, or the message).
+      if ((s.channel ?? "email") === "email") {
+        variables[`atm_subject_${i + 1}`] = s.subject
+        variables[`atm_body_${i + 1}`] = toHtml(s.body)
+      } else variables[`atm_body_${i + 1}`] = s.body
     })
+    const linkedinNote = steps.some((s) => (s.channel ?? "email") !== "email") && !p.contact.linkedinUrl ? `\n${p.contact.name} has no LinkedIn profile: lemlist skips the LinkedIn steps.` : ""
     const send = await this.prisma.$transaction(async (tx) => {
       const data = { brandId: lead.brandId, personId: p.contact.id, email, variant, templateVersionId: p.versionId, templateName: p.templateName, version: p.version, variables, status: "queued", error: null }
       const row = existing ? await tx.outreachSend.update({ where: { id: existing.id }, data }) : await tx.outreachSend.create({ data: { ...data, leadId, kind: rowKind, createdById: me?.id ?? null } })
       await this.queue.enqueue("lemlist.push", { sendId: row.id }, { db: tx, createdById: me?.id ?? null, maxAttempts: 6 })
-      await this.audit.record({ actor: me ?? { label: AUTO_LABEL }, section: SECTION, action: `${lead.brand.name}: ${kind === "sequence" ? "sent to lemlist" : `${KIND_WORDS[kind]} sent to lemlist`} (${p.templateName} v${p.version})`, entityType: "lead", entityId: leadId, after: `To ${p.contact.name} <${email}>${p.usedFallbackOpening ? "\nNo verified touch-one: back-up opening line used." : ""}${checked.note ? `\n${checked.note}` : ""}`, ip }, tx)
+      await this.audit.record({ actor: me ?? { label: AUTO_LABEL }, section: SECTION, action: `${lead.brand.name}: ${kind === "sequence" ? "sent to lemlist" : `${KIND_WORDS[kind]} sent to lemlist`} (${p.templateName} v${p.version})`, entityType: "lead", entityId: leadId, after: `To ${p.contact.name} <${email}>${p.usedFallbackOpening ? "\nNo verified touch-one: back-up opening line used." : ""}${checked.note ? `\n${checked.note}` : ""}${linkedinNote}`, ip }, tx)
       return row
     })
     return { send: this.sendView(send), already: false, campaign: campaignName(kind, p.templateName, p.version, variant) }
@@ -603,7 +623,9 @@ export class OutreachService implements OnModuleInit {
   }
 
   /** The campaign for a template version: made the first time, with its 7 variable-driven steps, sender and settings. */
-  private async campaignFor(versionId: string, variant: string, name: string, delays: number[]) {
+  private async campaignFor(versionId: string, variant: string, name: string, plan: { channel: string; delay: number }[]) {
+    const delays = plan.map((x) => x.delay)
+    const linkedin = plan.some((x) => x.channel !== "email")
     const STEPS = delays.length
     let c = await this.prisma.lemlistCampaign.findUnique({ where: { templateVersionId_variant: { templateVersionId: versionId, variant } } })
     // Deleted or archived in lemlist: the CRM stops using it (the row is kept, renamed out of the way, so its old events
@@ -621,14 +643,25 @@ export class OutreachService implements OnModuleInit {
     const main = Object.values(seqs ?? {}).find((s) => s.level === 0)
     sequenceId = main?._id ?? sequenceId
     if (!sequenceId) throw new Error("lemlist returned no sequence for the campaign.")
-    const have = (main?.steps ?? []).filter((s) => s.type === "email").length
+    const have = (main?.steps ?? []).length
     for (let i = have; i < STEPS; i++) {
-      await this.lemlist.call("POST", `/sequences/${encodeURIComponent(sequenceId)}/steps`, { type: "email", subject: `{{atm_subject_${i + 1}}}`, message: `{{atm_body_${i + 1}}}`, delay: i === 0 ? 0 : Math.max(1, delays[i] ?? 1) })
+      // Each step reads the lead's own wording ({{atm_subject_N}} / {{atm_body_N}}); LinkedIn steps by lemlist's types.
+      const delay = i === 0 ? 0 : Math.max(plan[i].channel === "email" ? 1 : 0, delays[i] ?? 1)
+      const ch = plan[i].channel
+      const step =
+        ch === "linkedin_visit"
+          ? { type: "linkedinVisit", delay }
+          : ch === "linkedin_invite"
+            ? { type: "linkedinInvite", message: `{{atm_body_${i + 1}}}`, delay }
+            : ch === "linkedin_message"
+              ? { type: "linkedinSend", message: `{{atm_body_${i + 1}}}`, delay }
+              : { type: "email", subject: `{{atm_subject_${i + 1}}}`, message: `{{atm_body_${i + 1}}}`, delay }
+      await this.lemlist.call("POST", `/sequences/${encodeURIComponent(sequenceId)}/steps`, step)
       await this.prisma.lemlistCampaign.update({ where: { id: c.id }, data: { stepsAdded: i + 1, sequenceId } })
     }
     const sender = await this.state<Sender>(SENDER_KEY)
     await this.lemlist.call("PATCH", `/campaigns/${encodeURIComponent(c.lemlistCampaignId)}`, { stopOnEmailReplied: true })
-    if (sender) await this.applySender(c.lemlistCampaignId, sender)
+    if (sender) await this.applySender(c.lemlistCampaignId, sender, linkedin)
     await this.autoReviewOn(c.lemlistCampaignId, c.name)
     // Not launched here: lemlist launches a campaign once it has leads (see launch()).
     return this.prisma.lemlistCampaign.update({ where: { id: c.id }, data: { state: "ready", sequenceId, stepsAdded: STEPS } })
@@ -709,14 +742,17 @@ export class OutreachService implements OnModuleInit {
       return "Not sent: the lead moved or the company is stopped."
     }
     const version = await this.prisma.emailTemplateVersion.findUnique({ where: { id: s.templateVersionId } })
-    let delays = ((version?.steps as { delayDays: number }[]) ?? []).map((x) => x.delayDays)
+    const vsteps = (version?.steps as { channel?: string; delayDays: number }[]) ?? []
+    let delays = vsteps.map((x) => x.delayDays)
     // Booking: the email straight away, the reminder after the configured working days (lemlist counts its sending days).
     // A pipeline rule: email 1, then each reminder after its days. Otherwise: the email, then the reminder after the
     // configured working days (lemlist counts its sending days).
     const rule = parseVariant(s.variant)
     if (kind === "booking") delays = rule ? [0, ...Array.from({ length: rule.reminders }, () => rule.waitDays)] : [0, Math.max(1, Number(await this.workTime.setting("booking.reminder_working_days", 3)) || 3)]
     try {
-      const c = await this.campaignFor(s.templateVersionId, s.variant, campaignName(kind, s.templateName, s.version, s.variant), delays)
+      // The campaign's steps: the template's channels (booking: emails only) with their waits.
+      const plan = delays.map((delay, i) => ({ channel: kind === "booking" ? "email" : (vsteps[i]?.channel ?? "email"), delay }))
+      const c = await this.campaignFor(s.templateVersionId, s.variant, campaignName(kind, s.templateName, s.version, s.variant), plan)
       const person = s.personId ? await this.prisma.person.findUnique({ where: { id: s.personId } }) : null
       const body = {
         email: s.email,
@@ -832,8 +868,15 @@ export class OutreachService implements OnModuleInit {
       interested: "marked_interested",
       emailsNotInterested: "marked_not_interested",
       notInterested: "marked_not_interested",
+      // LinkedIn: the same as for email.
+      linkedinReplied: "reply_received",
+      linkedinInterested: "marked_interested",
+      linkedinNotInterested: "marked_not_interested",
     }
-    const move = e.type === "emailsSent" && (e.sequenceStep ?? 0) === 0 && send.kind === "sequence" ? "email_sent" : (MOVE[e.type] ?? null)
+    // First touch on either channel (an email sent, a LinkedIn request or message sent) moves a lead at Target to
+    // Contacted; later sends are only recorded.
+    const atTarget = send.kind === "sequence" && FIRST_TOUCH.includes(e.type) ? (await this.prisma.lead.findUnique({ where: { id: send.leadId }, select: { stage: true, lane: true } }))?.stage === "target" : false
+    const move = atTarget ? "email_sent" : (MOVE[e.type] ?? null)
     const DONE: Record<string, string> = {
       email_sent: "Moved to Contacted.",
       reply_received: "Flagged: Reply received.",
@@ -842,7 +885,7 @@ export class OutreachService implements OnModuleInit {
     }
     let outcome = "Recorded on the timeline."
     // The reply itself, when lemlist sends its text: shown on the lead's history (the full email stays in lemlist).
-    const said = e.type === "emailsReplied" ? replyExcerpt(e.payload) : null
+    const said = e.type === "emailsReplied" || e.type === "linkedinReplied" ? replyExcerpt(e.payload) : null
     // A custom step's own emails: Interested moves the lead on to its next stage; a reply alone is just recorded (mark it
     // Interested or Not interested in lemlist, or move the lead on by hand). Not interested, unsubscribe, bounce: as usual.
     if (kindOf(send.kind) === "step" && (move === "marked_interested" || move === "reply_received")) {
@@ -852,7 +895,7 @@ export class OutreachService implements OnModuleInit {
     }
     if (move) {
       try {
-        const r = (await this.journey.event(send.leadId, { type: move, eventKey: `lemlist:${e.activityId}`, note: `lemlist: ${eventLabel(e.type)}${e.sequenceStep !== null ? ` (email ${e.sequenceStep + 1})` : ""}${said ? ` · "${said}"` : ""}` }, null, null)) as { ignored?: boolean }
+        const r = (await this.journey.event(send.leadId, { type: move, eventKey: `lemlist:${e.activityId}`, note: `lemlist: ${eventLabel(e.type)}${e.sequenceStep !== null ? ` (step ${e.sequenceStep + 1})` : ""}${said ? ` · "${said}"` : ""}` }, null, null)) as { ignored?: boolean }
         outcome = r.ignored ? "Already applied." : (DONE[move] ?? "Moved to Suppressed.")
       } catch (err) {
         outcome = `Recorded (no move: ${err instanceof Error ? err.message : String(err)})`

@@ -89,11 +89,15 @@ function checkOne(name: string, subject: string, body: string, first: boolean, b
  * Every email of a sequence, plus what applies to the sequence as a whole (an opt-out line). `booking`: the booking
  * emails go to someone who replied Interested, so the booking link is expected and no opt-out line is needed.
  */
-export function checkContent(steps: { name: string; subject: string; body: string }[], opts: { booking?: boolean } = {}): ContentCheck {
+export function checkContent(steps: { name: string; subject: string; body: string; channel?: string }[], opts: { booking?: boolean } = {}): ContentCheck {
   const booking = opts.booking === true
-  const emails = steps.map((s, i) => checkOne(s.name, s.subject, s.body, i === 0, booking))
+  // Emails are checked one by one; LinkedIn steps aren't emails (no subject, HTML or links rules): only a connection
+  // request's note is checked, against LinkedIn's 200 characters.
+  const mails = steps.filter((s) => (s.channel ?? "email") === "email")
+  const emails = mails.map((s, i) => checkOne(s.name, s.subject, s.body, i === 0, booking))
   const findings: Finding[] = []
-  if (!booking && steps.length && !steps.some((s) => OPT_OUT.test(s.body)))
+  for (const s of steps) if (s.channel === "linkedin_invite" && s.body.length > 200) findings.push({ level: "fail", what: `${s.name}: the note is ${s.body.length} characters.`, fix: "LinkedIn allows 200: shorten it." })
+  if (!booking && mails.length && !mails.some((s) => OPT_OUT.test(s.body)))
     findings.push({ level: "warn", what: "No easy way to say no.", fix: "Add a line such as “If this isn't relevant, just let me know and I won't follow up.” It cuts spam complaints, and Google and Yahoo expect an easy opt-out." })
   const all = Math.round(emails.reduce((p, e) => p + e.score, 0) / Math.max(1, emails.length)) - findings.length * 7
   return { score: Math.max(0, Math.min(...emails.map((e) => e.score), all)), emails, findings }

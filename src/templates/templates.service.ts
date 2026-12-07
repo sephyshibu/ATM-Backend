@@ -9,7 +9,7 @@ import { WorkTimeService } from "../jobs/work-time.service"
 import { PrismaService } from "../prisma/prisma.service"
 import { usdShort } from "../records/lenient"
 import { checkText, fill, joinAnd, MERGE_FIELDS, type MergeValues } from "./merge"
-import type { CreateTemplateDto, SaveDraftDto, SetRuleDto, TemplateKind, TemplateWordingDto } from "./templates.dto"
+import { STEP_CHANNELS, type CreateTemplateDto, type SaveDraftDto, type SetRuleDto, type StepChannel, type TemplateKind, type TemplateWordingDto } from "./templates.dto"
 import { checkContent } from "./content-check"
 
 // Email templates (Step 8).
@@ -25,11 +25,24 @@ import { checkContent } from "./content-check"
 const SECTION = "Email templates"
 type Db = Prisma.TransactionClient
 
-export const STEP_COUNT: Record<TemplateKind, number> = { sequence: 7, booking: 2 }
+/** Booking templates: exactly 2 emails. Sequences: 1 to 15 steps, emails and LinkedIn actions mixed. */
+export const STEP_COUNT: Record<TemplateKind, number> = { sequence: 15, booking: 2 }
 const KIND_LABEL: Record<TemplateKind, string> = { sequence: "Outreach sequence", booking: "Booking emails" }
 const BOOKING_STEPS = ["Booking email 1", "Booking reminder"]
+/** LinkedIn's limit for a connection request's note. */
+export const INVITE_NOTE_MAX = 200
 
-type Step = { subject: string; body: string; delayDays: number }
+type Step = { channel?: StepChannel; subject: string; body: string; delayDays: number }
+const channelOf = (s: { channel?: string | null }): StepChannel => (STEP_CHANNELS as readonly string[]).includes(s.channel ?? "") ? (s.channel as StepChannel) : "email"
+const LINKEDIN_NAMES: Record<Exclude<StepChannel, "email">, string> = { linkedin_visit: "LinkedIn: visit profile", linkedin_invite: "LinkedIn: connection request", linkedin_message: "LinkedIn: message" }
+
+/** A step's name: booking emails by role; in a sequence, emails numbered among the emails, LinkedIn steps by action. */
+export function stepName(kind: TemplateKind, steps: { channel?: string | null }[], i: number) {
+  if (kind === "booking") return BOOKING_STEPS[i] ?? `Email ${i + 1}`
+  const c = channelOf(steps[i])
+  if (c !== "email") return LINKEDIN_NAMES[c]
+  return `Email ${steps.slice(0, i + 1).filter((s) => channelOf(s) === "email").length}`
+}
 
 /** The order the matrix is searched in, most specific first. */
 const MATCH_ORDER = [
@@ -56,20 +69,31 @@ export class TemplatesService {
 
   /** The wording, tidied and checked: the right number of steps, no empty step, only known merge fields. */
   private wording(kind: TemplateKind, dto: TemplateWordingDto): { steps: Step[]; openingFallback: string; note: string } {
-    const count = STEP_COUNT[kind]
-    if (dto.steps.length !== count) throw badRequest(kind === "sequence" ? "A sequence has 7 emails." : "Booking templates have 2 emails: email 1 and the reminder.")
+    if (kind === "booking" && dto.steps.length !== STEP_COUNT.booking) throw badRequest("Booking templates have 2 emails: email 1 and the reminder.")
+    if (kind === "sequence" && (dto.steps.length < 1 || dto.steps.length > STEP_COUNT.sequence)) throw badRequest(`A sequence has 1 to ${STEP_COUNT.sequence} steps.`)
     const problems: string[] = []
-    const steps = dto.steps.map((s, i) => {
-      const name = kind === "booking" ? BOOKING_STEPS[i] : `Email ${i + 1}`
-      const subject = s.subject.trim()
-      const body = s.body.replace(/[ \t]+$/gm, "").trim()
-      if (!subject) problems.push(`${name}: write a subject.`)
-      if (!body) problems.push(`${name}: write the email.`)
-      for (const p of [...checkText(subject), ...checkText(body)]) problems.push(`${name}: ${p}`)
-      // The first email goes out on the release day; a booking reminder waits for the configured working days.
+    if (kind === "sequence" && !dto.steps.some((s) => channelOf(s) === "email")) problems.push("A sequence needs at least one email.")
+    const steps = dto.steps.map((s, i): Step => {
+      const channel = kind === "booking" ? "email" : channelOf(s)
+      const name = stepName(kind, dto.steps, i)
+      // The first step goes out on the release day; a booking reminder waits for the configured working days.
       const delayDays = i === 0 || kind === "booking" ? 0 : s.delayDays
-      if (kind === "sequence" && i > 0 && delayDays < 1) problems.push(`${name}: wait at least 1 day after the previous email.`)
-      return { subject, body, delayDays }
+      const body = s.body.replace(/[ \t]+$/gm, "").trim()
+      if (channel === "email") {
+        const subject = s.subject.trim()
+        if (!subject) problems.push(`${name}: write a subject.`)
+        if (!body) problems.push(`${name}: write the email.`)
+        for (const p of [...checkText(subject), ...checkText(body)]) problems.push(`${name}: ${p}`)
+        if (kind === "sequence" && i > 0 && delayDays < 1) problems.push(`${name}: wait at least 1 day after the previous step.`)
+        return kind === "booking" ? { subject, body, delayDays } : { channel, subject, body, delayDays }
+      }
+      // LinkedIn: no subject. A visit has no text; a request's note is optional (LinkedIn allows 200 characters); a
+      // message needs text.
+      if (channel === "linkedin_visit") return { channel, subject: "", body: "", delayDays }
+      if (channel === "linkedin_message" && !body) problems.push(`${name} (step ${i + 1}): write the message.`)
+      if (channel === "linkedin_invite" && body.replace(/\{\{[^}]*\}\}/g, "").length > INVITE_NOTE_MAX) problems.push(`${name} (step ${i + 1}): the note is over LinkedIn's ${INVITE_NOTE_MAX} characters.`)
+      for (const p of checkText(body)) problems.push(`${name} (step ${i + 1}): ${p}`)
+      return { channel, subject: "", body, delayDays }
     })
     const openingFallback = (dto.openingFallback ?? "").trim()
     for (const p of checkText(openingFallback)) problems.push(`Back-up opening line: ${p}`)
@@ -399,7 +423,7 @@ export class TemplatesService {
     return {
       brand: b,
       values,
-      contact: p ? { id: p.id, name: `${p.firstName} ${p.lastName}`.trim(), email: p.email, why: contactWhy } : null,
+      contact: p ? { id: p.id, name: `${p.firstName} ${p.lastName}`.trim(), email: p.email, linkedinUrl: p.linkedinUrl || null, why: contactWhy } : null,
       touchOne: touch ? "verified" : touchAny ? "not_verified" : "missing",
     }
   }
@@ -414,7 +438,7 @@ export class TemplatesService {
       for (const m of [...subject.missing, ...body.missing]) missing.add(m)
       if (subject.usedFallbackOpening || body.usedFallbackOpening) usedFallbackOpening = true
       if ([...subject.used, ...body.used].includes("touchOne")) usesTouchOne = true
-      return { step: i + 1, name: kind === "booking" ? BOOKING_STEPS[i] : `Email ${i + 1}`, delayDays: s.delayDays, subject: subject.text, body: body.text }
+      return { step: i + 1, channel: channelOf(s), name: stepName(kind, steps, i), delayDays: s.delayDays, subject: subject.text, body: body.text }
     })
     return { steps: rendered, missing: [...missing], usedFallbackOpening, usesTouchOne }
   }
@@ -441,6 +465,9 @@ export class TemplatesService {
         )
       if (rendered.missing.length) warnings.push(`Empty: ${rendered.missing.join(", ")}. These show as ⟦…⟧ below; fill them on the brand, or give the field a fallback in the template ({{field|text}}).`)
       if (r.matchedBy !== MATCH_ORDER[0].label && r.tried.length) warnings.push(`Nothing set for ${r.tried[0]}, so the template for ${r.matchedBy} is used.`)
+      // LinkedIn steps: lemlist skips them for a contact without a LinkedIn profile; a long note is refused.
+      if (rendered.steps.some((s) => s.channel !== "email") && v.contact && !v.contact.linkedinUrl) warnings.push(`${v.contact.name} has no LinkedIn profile, so lemlist skips this sequence's LinkedIn steps. Add it on the contact.`)
+      for (const s of rendered.steps) if (s.channel === "linkedin_invite" && s.body.length > INVITE_NOTE_MAX) warnings.push(`${s.name} (step ${s.step}): the filled-in note is ${s.body.length} characters, over LinkedIn's ${INVITE_NOTE_MAX}. Shorten it in the template.`)
       out.push({
         kind,
         template: { id: r.template.id, name: r.template.name },
@@ -472,6 +499,7 @@ export class TemplatesService {
     if (!r.template || !r.version || problems.length) return { ok: false as const, problems }
     const rendered = this.render(kind, r.version.steps as Step[], r.version.openingFallback, v.values)
     if (rendered.missing.length) problems.push(`Empty in the emails: ${rendered.missing.join(", ")}. Fill them on the brand, or give them a fallback in the template.`)
+    for (const s of rendered.steps) if (s.channel === "linkedin_invite" && s.body.length > INVITE_NOTE_MAX) problems.push(`${s.name} (step ${s.step}): the filled-in note is ${s.body.length} characters, over LinkedIn's ${INVITE_NOTE_MAX}. Shorten it in the template.`)
     if (problems.length) return { ok: false as const, problems }
     return {
       ok: true as const,
@@ -488,9 +516,10 @@ export class TemplatesService {
   /** Fills unsaved wording with a brand's values: the editor's preview. */
   async preview(kind: TemplateKind, dto: TemplateWordingDto & { brandId: string }) {
     const v = await this.valuesFor(this.prisma, dto.brandId)
-    const steps = dto.steps.map((s) => ({ subject: s.subject ?? "", body: s.body ?? "", delayDays: s.delayDays ?? 0 }))
+    const steps = dto.steps.map((s) => ({ channel: kind === "booking" ? undefined : channelOf(s), subject: s.subject ?? "", body: s.body ?? "", delayDays: s.delayDays ?? 0 }))
     const r = this.render(kind, steps, (dto.openingFallback ?? "").trim(), v.values)
-    const problems = steps.flatMap((s, i) => [...checkText(s.subject), ...checkText(s.body)].map((p) => `${kind === "booking" ? BOOKING_STEPS[i] : `Email ${i + 1}`}: ${p}`))
+    const problems = steps.flatMap((s, i) => [...checkText(s.subject), ...checkText(s.body)].map((p) => `${stepName(kind, steps, i)}: ${p}`))
+    for (const s of r.steps) if (s.channel === "linkedin_invite" && s.body.length > INVITE_NOTE_MAX) problems.push(`${s.name} (step ${s.step}): the filled-in note is ${s.body.length} characters, over LinkedIn's ${INVITE_NOTE_MAX}.`)
     return { contact: v.contact, touchOne: v.touchOne, steps: r.steps, missing: r.missing, usedFallbackOpening: r.usedFallbackOpening, problems, check: checkContent(r.steps, { booking: kind === "booking" }) }
   }
 }
