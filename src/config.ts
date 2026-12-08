@@ -46,6 +46,14 @@ export function readConfig() {
       /** The public https address lemlist posts events to: <your backend>/api/v1/webhooks/lemlist. */
       webhookUrl: (env.LEMLIST_WEBHOOK_URL ?? "").trim(),
     },
+    /** Clay (people and email enrichment): the Public API key is a server secret; the function ids come from Clay. */
+    clay: {
+      apiKey: (env.CLAY_API_KEY ?? "").trim(),
+      /** The "Work Email" Clay-managed function's routine id. */
+      workEmailRoutine: (env.CLAY_WORK_EMAIL_ROUTINE ?? "").trim(),
+      /** The "Find People at Company" Clay-managed function's routine id. */
+      peopleRoutine: (env.CLAY_PEOPLE_ROUTINE ?? "").trim(),
+    },
     seedAdminEmails: list(env.SEED_ADMIN_EMAILS),
     sessionDays: num(env.SESSION_DAYS, 7),
     inviteDays: num(env.INVITE_DAYS, 7),

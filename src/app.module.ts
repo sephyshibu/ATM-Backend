@@ -21,6 +21,7 @@ import { SettingsModule } from "./settings/settings.module"
 import { TemplatesModule } from "./templates/templates.module"
 import { PipelinesModule } from "./pipelines/pipelines.module"
 import { FormsModule } from "./forms/forms.module"
+import { EnrichmentModule } from "./enrichment/enrichment.module"
 import { UsersModule } from "./users/users.module"
 
 @Module({
@@ -43,6 +44,7 @@ import { UsersModule } from "./users/users.module"
     FormsModule,
     SchedulingModule,
     OutreachModule,
+    EnrichmentModule,
   ],
   controllers: [HealthController],
   providers: [

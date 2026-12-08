@@ -1320,3 +1320,65 @@ model FormInvite {
   @@index([leadId])
   @@map("form_invite")
 }
+
+/// A Clay search (ICP, company → people, contact → email): its review list is enrichment_result.
+model EnrichmentSearch {
+  id             String   @id @default(uuid()) @db.Uuid
+  /// icp | company | contact
+  kind           String
+  label          String
+  /// The Clay query (ICP searches).
+  query          String   @default("")
+  input          Json     @default("{}")
+  /// Clay's search id (ICP) or function run id (company).
+  clayId         String?  @map("clay_id")
+  /// running | done | failed
+  status         String
+  error          String?
+  found          Int      @default(0)
+  hasMore        Boolean  @default(false) @map("has_more")
+  createdAt      DateTime @default(now()) @map("created_at")
+  createdById    String?  @map("created_by_id") @db.Uuid
+  createdByLabel String   @map("created_by_label")
+
+  results EnrichmentResult[]
+
+  @@index([createdAt])
+  @@map("enrichment_search")
+}
+
+/// One person Clay found, waiting for review. Added to the CRM only by a person ("Add to CRM").
+model EnrichmentResult {
+  id            String    @id @default(uuid()) @db.Uuid
+  searchId      String    @map("search_id") @db.Uuid
+  fullName      String    @map("full_name")
+  firstName     String    @default("") @map("first_name")
+  lastName      String    @default("") @map("last_name")
+  title         String    @default("")
+  companyName   String    @default("") @map("company_name")
+  companyDomain String?   @map("company_domain")
+  linkedinUrl   String?   @map("linkedin_url")
+  location      String    @default("")
+  email         String?
+  /// none | pending | found | not_found | failed
+  emailState    String    @default("none") @map("email_state")
+  emailNote     String?   @map("email_note")
+  /// The Clay function run looking up the email.
+  runId         String?   @map("run_id")
+  /// new | added | dismissed
+  status        String    @default("new")
+  personId      String?   @map("person_id") @db.Uuid
+  brandId       String?   @map("brand_id") @db.Uuid
+  addedAt       DateTime? @map("added_at")
+  addedByLabel  String?   @map("added_by_label")
+  /// What Clay returned, as it came.
+  raw           Json      @default("{}")
+  createdAt     DateTime  @default(now()) @map("created_at")
+  updatedAt     DateTime  @updatedAt @map("updated_at")
+
+  search EnrichmentSearch @relation(fields: [searchId], references: [id])
+
+  @@index([searchId])
+  @@index([runId])
+  @@map("enrichment_result")
+}
