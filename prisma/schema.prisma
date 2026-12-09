@@ -1337,11 +1337,14 @@ model EnrichmentSearch {
   error          String?
   found          Int      @default(0)
   hasMore        Boolean  @default(false) @map("has_more")
+  /// What a brand batch asked for: { people, emails, company }.
+  options        Json     @default("{}")
   createdAt      DateTime @default(now()) @map("created_at")
   createdById    String?  @map("created_by_id") @db.Uuid
   createdByLabel String   @map("created_by_label")
 
-  results EnrichmentResult[]
+  results   EnrichmentResult[]
+  companies EnrichmentCompany[]
 
   @@index([createdAt])
   @@map("enrichment_search")
@@ -1368,6 +1371,8 @@ model EnrichmentResult {
   /// new | added | dismissed
   status        String    @default("new")
   personId      String?   @map("person_id") @db.Uuid
+  /// The brand this person was found for (brand Enrich); Verify adds them there.
+  forBrandId    String?   @map("for_brand_id") @db.Uuid
   brandId       String?   @map("brand_id") @db.Uuid
   addedAt       DateTime? @map("added_at")
   addedByLabel  String?   @map("added_by_label")
@@ -1380,5 +1385,30 @@ model EnrichmentResult {
 
   @@index([searchId])
   @@index([runId])
+  @@index([forBrandId])
   @@map("enrichment_result")
+}
+
+/// Company details Clay found for a brand, waiting for verification. Applying fills only the brand's empty fields.
+model EnrichmentCompany {
+  id             String    @id @default(uuid()) @db.Uuid
+  searchId       String    @map("search_id") @db.Uuid
+  brandId        String    @map("brand_id") @db.Uuid
+  runId          String?   @map("run_id")
+  /// pending | found | not_found | failed | applied | dismissed
+  status         String    @default("pending")
+  note           String?
+  /// industry, employees, revenue, country, countryCode, description, linkedinUrl, name, website
+  fields         Json      @default("{}")
+  raw            Json      @default("{}")
+  appliedAt      DateTime? @map("applied_at")
+  appliedByLabel String?   @map("applied_by_label")
+  createdAt      DateTime  @default(now()) @map("created_at")
+  updatedAt      DateTime  @updatedAt @map("updated_at")
+
+  search EnrichmentSearch @relation(fields: [searchId], references: [id])
+
+  @@index([brandId])
+  @@index([runId])
+  @@map("enrichment_company")
 }

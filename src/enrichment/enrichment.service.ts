@@ -4,6 +4,7 @@ import type { EnrichmentResult, Prisma } from "@prisma/client"
 import { AuditService } from "../audit/audit.service"
 import { appConfig } from "../config"
 import { badRequest, conflict, notFound } from "../common/errors"
+import { COUNTRY_CODES } from "../common/countries"
 import { actorLabel, type RequestUser } from "../common/request-user"
 import { JobQueue } from "../jobs/job-queue.service"
 import { PrismaService } from "../prisma/prisma.service"
@@ -20,6 +21,12 @@ import { ClayClient, ClayError } from "./clay-client"
 //   Contact → email     The "Work Email" function (CLAY_WORK_EMAIL_ROUTINE) on a name + company website.
 //   Find emails         The same Work Email function on picked rows of any search.
 //
+//   Enrich brands       From Records: up to 100 brands at once. Find People at Company on each brand's website and
+//                       Enrich Company (CLAY_COMPANY_ROUTINE) for the company details. Emails are not looked up
+//                       automatically: on the brand, people are picked by designation and "Find email" runs Work Email
+//                       on those only, at most 4 per brand. Everything waits on the brand for Verify: verified people are added to that
+//                       brand; verified company details fill only the brand's empty fields (nothing is overwritten).
+//
 // Functions run asynchronously in Clay: the run is started, then a job reads its results every 20 seconds.
 // "Add to CRM" puts a row on an existing brand as a new person, through the usual person checks (required fields,
 // one email one brand). Every search and every add is in the change log. Searches and email lookups use Clay credits.
@@ -33,6 +40,25 @@ const MAX_ROWS = 500
 // Clay's error message names the inputs a function needs, so a wrong name shows up on the row as "Lookup failed: …".
 const WORK_EMAIL_INPUTS = { fullName: "Full Name", domain: "Company Domain", companyName: "Company Name" }
 const PEOPLE_INPUTS = { domain: "Company Domain", linkedin: "Company LinkedIn URL" }
+const COMPANY_INPUTS = { domain: "Company Identifier" }
+const MAX_BRANDS = 100
+/** Email lookups per brand: only the 2–4 people that matter get one (each costs credits). */
+const MAX_EMAILS_PER_BRAND = 4
+
+type Kind = "email" | "people" | "company"
+type BrandOptions = { people: boolean; emails: boolean; company: boolean }
+const regionNames = new Intl.DisplayNames(["en"], { type: "region" })
+/** A Clay country (a code, or a name like "United States") as an ISO code, or null. */
+function countryCode(v: string): string | null {
+  const t = v.trim()
+  if (!t) return null
+  if (t.length === 2 && COUNTRY_CODES.has(t.toUpperCase())) return t.toUpperCase()
+  const low = t.toLowerCase().replace(/^the /, "")
+  const alias: Record<string, string> = { usa: "US", "united states of america": "US", uk: "GB", "united kingdom": "GB", "south korea": "KR", "korea": "KR", uae: "AE", vietnam: "VN", russia: "RU" }
+  if (alias[low]) return alias[low]
+  for (const c of COUNTRY_CODES) if ((regionNames.of(c) ?? "").toLowerCase() === low) return c
+  return null
+}
 
 type Json = Record<string, unknown>
 const isObj = (v: unknown): v is Json => !!v && typeof v === "object" && !Array.isArray(v)
@@ -121,14 +147,16 @@ export class EnrichmentService implements OnModuleInit {
   ) {}
 
   onModuleInit() {
-    this.queue.register("clay.poll", "Read a Clay function's results", (p) => this.pollJob(String(p.searchId ?? ""), String(p.runId ?? ""), p.kind === "people" ? "people" : "email", Number(p.tries ?? 0)))
+    this.queue.register("clay.poll", "Read a Clay function's results", (p) =>
+      this.pollJob(String(p.searchId ?? ""), String(p.runId ?? ""), p.kind === "people" || p.kind === "company" ? p.kind : "email", Number(p.tries ?? 0)),
+    )
   }
 
   // ---------------------------------------------------------------- Status
 
   status() {
     const c = appConfig().clay
-    return { configured: this.clay.configured, keyHint: this.clay.keyHint(), workEmailRoutine: !!c.workEmailRoutine, peopleRoutine: !!c.peopleRoutine }
+    return { configured: this.clay.configured, keyHint: this.clay.keyHint(), workEmailRoutine: !!c.workEmailRoutine, peopleRoutine: !!c.peopleRoutine, companyRoutine: !!c.companyRoutine }
   }
 
   /** "Test the connection": who Clay says the key belongs to. */
@@ -289,7 +317,7 @@ export class EnrichmentService implements OnModuleInit {
   }
 
   /** Find emails: the Work Email function on picked rows (up to 100 at a time). */
-  async findEmails(ids: string[], me: RequestUser, ip: string | null, log = true) {
+  async findEmails(ids: string[], me: Pick<RequestUser, "id"> & Partial<RequestUser>, ip: string | null, log = true) {
     const routine = appConfig().clay.workEmailRoutine
     if (!routine) throw badRequest("Add CLAY_WORK_EMAIL_ROUTINE (the id of Clay's \"Work Email\" function) to the backend .env and restart.")
     const rows = await this.prisma.enrichmentResult.findMany({ where: { id: { in: [...new Set(ids)] } } })
@@ -297,6 +325,16 @@ export class EnrichmentService implements OnModuleInit {
     const usable = todo.filter((r) => r.fullName && r.companyDomain)
     const skipped = todo.length - usable.length
     if (!usable.length) throw badRequest(skipped ? "Those rows have no company website, so Clay can't look their emails up." : "Nothing to look up: those rows have an email already, are being looked up, or were added.")
+    // At most MAX_EMAILS_PER_BRAND lookups per brand (counting earlier ones), so credits go only to the people that matter.
+    const perBrand = new Map<string, number>()
+    for (const r of usable) if (r.forBrandId) perBrand.set(r.forBrandId, (perBrand.get(r.forBrandId) ?? 0) + 1)
+    for (const [brandId, asked] of perBrand) {
+      const used = await this.prisma.enrichmentResult.count({ where: { forBrandId: brandId, emailState: { not: "none" }, runId: { not: null } } })
+      if (used + asked > MAX_EMAILS_PER_BRAND) {
+        const left = Math.max(MAX_EMAILS_PER_BRAND - used, 0)
+        throw badRequest(left ? `Up to ${MAX_EMAILS_PER_BRAND} email lookups per brand: ${left} left for this brand. Pick ${left === 1 ? "one person" : `${left} people`}.` : `This brand has used its ${MAX_EMAILS_PER_BRAND} email lookups.`)
+      }
+    }
     const searchIds = new Set(usable.map((r) => r.searchId))
     for (let i = 0; i < usable.length; i += 100) {
       const chunk = usable.slice(i, i + 100)
@@ -315,7 +353,7 @@ export class EnrichmentService implements OnModuleInit {
       await this.prisma.enrichmentResult.updateMany({ where: { id: { in: chunk.map((r) => r.id) } }, data: { emailState: "pending", runId, emailNote: null } })
       await this.queue.enqueue("clay.poll", { searchId: chunk[0].searchId, runId, kind: "email", tries: 0 }, { runAt: new Date(Date.now() + POLL_MS), maxAttempts: 3, createdById: me.id })
     }
-    if (log) for (const sid of searchIds) await this.audit.record({ actor: me, section: SECTION, action: `Asked Clay for ${usable.filter((r) => r.searchId === sid).length} work email(s)`, entityType: "enrichment_search", entityId: sid, ip })
+    if (log) for (const sid of searchIds) await this.audit.record({ actor: me as RequestUser, section: SECTION, action: `Asked Clay for ${usable.filter((r) => r.searchId === sid).length} work email(s)`, entityType: "enrichment_search", entityId: sid, ip })
     return { started: usable.length, skipped, message: `Looking up ${usable.length} email${usable.length === 1 ? "" : "s"} in Clay; results show in a minute or two.${skipped ? ` ${skipped} skipped (no company website).` : ""}` }
   }
 
@@ -328,7 +366,7 @@ export class EnrichmentService implements OnModuleInit {
 
   // ---------------------------------------------------------------- Results of a run
 
-  private async pollJob(searchId: string, runId: string, kind: "email" | "people", tries: number) {
+  private async pollJob(searchId: string, runId: string, kind: Kind, tries: number) {
     const items: Json[] = []
     let cursor: string | undefined
     let first: Json | null = null
@@ -346,11 +384,12 @@ export class EnrichmentService implements OnModuleInit {
       cursor = str(r.data?.cursor) || undefined
       if (!cursor) break
     }
-    return kind === "email" ? this.applyEmails(runId, items) : this.applyPeople(searchId, items)
+    return kind === "email" ? this.applyEmails(runId, items) : kind === "company" ? this.applyCompanies(runId, items) : this.applyPeople(searchId, runId, items)
   }
 
-  private async giveUp(searchId: string, runId: string, kind: "email" | "people", why: string) {
+  private async giveUp(searchId: string, runId: string, kind: Kind, why: string) {
     if (kind === "email") await this.prisma.enrichmentResult.updateMany({ where: { runId, emailState: "pending" }, data: { emailState: "failed", emailNote: why.slice(0, 300) } })
+    else if (kind === "company") await this.prisma.enrichmentCompany.updateMany({ where: { runId, status: "pending" }, data: { status: "failed", note: why.slice(0, 300) } })
     else await this.prisma.enrichmentSearch.update({ where: { id: searchId }, data: { status: "failed", error: why.slice(0, 500) } })
     return `Run ${runId}: ${why}`
   }
@@ -386,9 +425,10 @@ export class EnrichmentService implements OnModuleInit {
     return `Run ${runId}: ${found} of ${rows.length} email(s) found.`
   }
 
-  private async applyPeople(searchId: string, items: Json[]) {
+  private async applyPeople(searchId: string, runId: string, items: Json[]) {
     const s = await this.prisma.enrichmentSearch.findUnique({ where: { id: searchId } })
     if (!s) return "The search was not found."
+    if (s.kind === "brands") return this.applyBrandPeople(s, items)
     const input = (isObj(s.input) ? s.input : {}) as { companyName?: string; domain?: string | null }
     const item = items.find((x) => str(x.id) === searchId) ?? items[0]
     if (item && (str(item.status) === "failed" || item.error)) {
@@ -403,6 +443,227 @@ export class EnrichmentService implements OnModuleInit {
       await tx.enrichmentSearch.update({ where: { id: searchId }, data: { status: "done", found: rows.length, error: rows.length ? null : "Clay found no people at this company." } })
     })
     return `${rows.length} people found at ${s.label}.`
+  }
+
+  // ---------------------------------------------------------------- Enrich brands
+
+  /** Enrich brands: people + emails + company details for up to 100 brands, each by its website. */
+  async enrichBrands(dto: { brandIds: string[] } & Partial<BrandOptions>, me: RequestUser, ip: string | null) {
+    const c = appConfig().clay
+    const opts: BrandOptions = { people: dto.people !== false, emails: dto.emails === true && dto.people !== false, company: dto.company !== false }
+    if (!opts.people && !opts.company) throw badRequest("Pick what to look up: people, company details, or both.")
+    if (!this.clay.configured) throw badRequest("Clay isn't connected: add CLAY_API_KEY to the backend .env and restart.")
+    if (opts.people && !c.peopleRoutine) throw badRequest("Add CLAY_PEOPLE_ROUTINE (Clay's \"Find People at Company\" function) to the backend .env and restart.")
+    if (opts.emails && !c.workEmailRoutine) throw badRequest("Add CLAY_WORK_EMAIL_ROUTINE (Clay's \"Work Email\" function) to the backend .env and restart, or untick emails.")
+    if (opts.company && !c.companyRoutine) throw badRequest("Add CLAY_COMPANY_ROUTINE (Clay's \"Enrich Company\" function) to the backend .env and restart, or untick company details.")
+    const ids = [...new Set(dto.brandIds)]
+    if (!ids.length) throw badRequest("Pick at least one brand.")
+    if (ids.length > MAX_BRANDS) throw badRequest(`Enrich up to ${MAX_BRANDS} brands at a time.`)
+    const brands = await this.prisma.brand.findMany({ where: { id: { in: ids }, archivedAt: null }, select: { id: true, name: true, domain: true } })
+    const usable = brands.filter((b) => b.domain)
+    const noSite = brands.filter((b) => !b.domain).map((b) => b.name)
+    if (!usable.length) throw badRequest("None of those brands has a website, and Clay looks companies up by website.")
+
+    const label = usable.length === 1 ? usable[0].name : `${usable.length} brands`
+    const s = await this.prisma.enrichmentSearch.create({
+      data: { kind: "brands", label, input: { brandIds: usable.map((b) => b.id), skipped: noSite } as Prisma.InputJsonValue, options: opts as Prisma.InputJsonValue, status: opts.people ? "running" : "done", createdById: me.id, createdByLabel: actorLabel(me) },
+    })
+    try {
+      if (opts.people) {
+        const runId = await this.startRun(c.peopleRoutine, usable.map((b) => ({ id: b.id, inputs: { [PEOPLE_INPUTS.domain]: b.domain } })))
+        await this.prisma.enrichmentSearch.update({ where: { id: s.id }, data: { clayId: runId } })
+        await this.queue.enqueue("clay.poll", { searchId: s.id, runId, kind: "people", tries: 0 }, { runAt: new Date(Date.now() + POLL_MS), maxAttempts: 3, createdById: me.id })
+      }
+      if (opts.company) {
+        const runId = await this.startRun(c.companyRoutine, usable.map((b) => ({ id: b.id, inputs: { [COMPANY_INPUTS.domain]: b.domain } })))
+        await this.prisma.enrichmentCompany.createMany({ data: usable.map((b) => ({ searchId: s.id, brandId: b.id, runId })) })
+        await this.queue.enqueue("clay.poll", { searchId: s.id, runId, kind: "company", tries: 0 }, { runAt: new Date(Date.now() + POLL_MS), maxAttempts: 3, createdById: me.id })
+      }
+    } catch (e) {
+      await this.prisma.enrichmentSearch.update({ where: { id: s.id }, data: { status: "failed", error: (e instanceof Error ? e.message : String(e)).slice(0, 500) } })
+      this.fail(e)
+    }
+    const what = [opts.people && "people", opts.emails && "emails", opts.company && "company details"].filter(Boolean).join(", ")
+    await this.audit.record({ actor: me, section: SECTION, action: `Asked Clay to enrich ${label} (${what})`, entityType: "enrichment_search", entityId: s.id, after: usable.map((b) => b.name).join(", ").slice(0, 2000), ip })
+    return {
+      searchId: s.id,
+      started: usable.length,
+      skipped: noSite,
+      message: `Enriching ${label} with Clay (${what}). Results show on each brand in a few minutes, waiting for you to verify.${noSite.length ? ` Skipped ${noSite.length} without a website: ${noSite.slice(0, 5).join(", ")}${noSite.length > 5 ? "…" : ""}.` : ""}`,
+    }
+  }
+
+  /** Find People at Company results for a brand batch: one item per brand (its id is the brand's). */
+  private async applyBrandPeople(s: { id: string; options: Prisma.JsonValue; createdById: string | null }, items: Json[]) {
+    const opts = (isObj(s.options) ? s.options : {}) as Partial<BrandOptions>
+    const brandIds = items.map((x) => str(x.id)).filter(Boolean)
+    const brands = await this.prisma.brand.findMany({ where: { id: { in: brandIds } }, select: { id: true, name: true, domain: true } })
+    const brandById = new Map(brands.map((b) => [b.id, b]))
+    // Skip people already waiting on, or added to, the same brand (a brand enriched twice doesn't double up).
+    const existing = await this.prisma.enrichmentResult.findMany({ where: { forBrandId: { in: brandIds }, status: { in: ["new", "added"] } }, select: { forBrandId: true, fullName: true, linkedinUrl: true } })
+    const seen = new Set(existing.flatMap((e) => [`${e.forBrandId}|${e.fullName.toLowerCase()}`, e.linkedinUrl ? `${e.forBrandId}|${e.linkedinUrl.toLowerCase()}` : ""]).filter(Boolean))
+    const rows: Prisma.EnrichmentResultCreateManyInput[] = []
+    let failed = 0
+    for (const item of items) {
+      const b = brandById.get(str(item.id))
+      if (!b) continue
+      if (str(item.status) === "failed" || item.error) {
+        failed++
+        continue
+      }
+      for (const p of findPeople(item.result ?? item.output ?? item).slice(0, 50)) {
+        const r = personRow(p, { name: b.name, domain: b.domain })
+        if (!r.fullName) continue
+        const keys = [`${b.id}|${r.fullName.toLowerCase()}`, r.linkedinUrl ? `${b.id}|${r.linkedinUrl.toLowerCase()}` : ""].filter(Boolean)
+        if (keys.some((k) => seen.has(k))) continue
+        keys.forEach((k) => seen.add(k))
+        rows.push({ ...r, companyDomain: r.companyDomain || b.domain, searchId: s.id, forBrandId: b.id, emailState: r.email ? "found" : "none", raw: p as Prisma.InputJsonValue })
+      }
+    }
+    const created = rows.length ? await this.prisma.enrichmentResult.createManyAndReturn({ data: rows, select: { id: true } }) : []
+    await this.prisma.enrichmentSearch.update({ where: { id: s.id }, data: { status: "done", found: { increment: created.length }, error: failed ? `Clay couldn't look up ${failed} brand(s).` : null } })
+    let emails = ""
+    if (opts.emails && created.length) {
+      try {
+        const r = await this.findEmails(created.map((x) => x.id), { id: s.createdById, label: "System (Clay enrich)" } as unknown as RequestUser, null, false)
+        emails = ` Looking up ${r.started} email(s).`
+      } catch (e) {
+        emails = ` Emails not looked up: ${e instanceof Error ? e.message : String(e)}`
+      }
+    }
+    return `${created.length} people found for ${brands.length} brand(s).${emails}`
+  }
+
+  /** Enrich Company results: the details are kept per brand for Verify. */
+  private async applyCompanies(runId: string, items: Json[]) {
+    const rows = await this.prisma.enrichmentCompany.findMany({ where: { runId, status: "pending" } })
+    const byBrand = new Map(items.map((x) => [str(x.id), x]))
+    let found = 0
+    for (const row of rows) {
+      const item = byBrand.get(row.brandId)
+      if (!item) {
+        await this.prisma.enrichmentCompany.update({ where: { id: row.id }, data: { status: "not_found", note: "Clay returned nothing for this company." } })
+        continue
+      }
+      if (str(item.status) === "failed" || item.error) {
+        await this.prisma.enrichmentCompany.update({ where: { id: row.id }, data: { status: "failed", note: (str(isObj(item.error) ? item.error.message : item.error) || "Clay couldn't look this up.").slice(0, 300) } })
+        continue
+      }
+      const result = item.result ?? item.output ?? item
+      const pick = (test: (k: string) => boolean) => {
+        const v = findValue(result, (k, x) => test(k) && (typeof x === "string" || typeof x === "number"))
+        return str(v)
+      }
+      const country = pick((k) => k === "country" || k === "hq_country" || k === "headquarters_country" || k === "country_name")
+      const fields = {
+        name: pick((k) => k === "name" || k === "company_name"),
+        industry: pick((k) => k.includes("industry")),
+        employees: pick((k) => k.includes("employee") || k.includes("headcount") || k === "size"),
+        revenue: pick((k) => k.includes("revenue")),
+        country,
+        countryCode: country ? countryCode(country) : null,
+        description: pick((k) => k.includes("description") || k === "about" || k === "summary").slice(0, 2000),
+        linkedinUrl: str(findValue(result, (k, v) => k.includes("linkedin") && typeof v === "string" && /linkedin\.com/i.test(v))),
+        website: str(findValue(result, (k, v) => (k === "website" || k === "domain" || k === "url" || k === "website_url") && typeof v === "string" && !/linkedin\.com/i.test(v))),
+      }
+      const any = Object.entries(fields).some(([k, v]) => k !== "countryCode" && !!v)
+      if (any) found++
+      await this.prisma.enrichmentCompany.update({ where: { id: row.id }, data: { status: any ? "found" : "not_found", note: any ? null : "Clay found no details.", fields: fields as Prisma.InputJsonValue, raw: result as Prisma.InputJsonValue } })
+    }
+    return `Company details found for ${found} of ${rows.length} brand(s).`
+  }
+
+  /** What Clay found for one brand and hasn't been verified yet. */
+  async brandResults(brandId: string) {
+    const [people, companies, running] = await Promise.all([
+      this.prisma.enrichmentResult.findMany({ where: { forBrandId: brandId, status: "new" }, orderBy: { createdAt: "asc" } }),
+      this.prisma.enrichmentCompany.findMany({ where: { brandId, status: { in: ["pending", "found", "failed", "not_found"] } }, orderBy: { createdAt: "desc" }, take: 1 }),
+      this.prisma.enrichmentSearch.count({ where: { kind: "brands", status: "running", input: { path: ["brandIds"], array_contains: [brandId] } } }),
+    ])
+    const emails = [...new Set(people.map((r) => r.email).filter((e): e is string => !!e))]
+    const owners = emails.length ? await this.prisma.person.findMany({ where: { email: { in: emails }, archivedAt: null }, select: { email: true, firstName: true, lastName: true, organisation: { select: { name: true } } } }) : []
+    const byEmail = new Map(owners.map((o) => [o.email!, o]))
+    const emailLookups = await this.prisma.enrichmentResult.count({ where: { forBrandId: brandId, emailState: { not: "none" }, runId: { not: null } } })
+    return {
+      running: running > 0,
+      emailLookups,
+      maxEmailLookups: MAX_EMAILS_PER_BRAND,
+      people: people.map(({ raw: _raw, ...r }) => {
+        const o = r.email ? byEmail.get(r.email) : undefined
+        return { ...r, brandName: null, inCrm: o ? `${`${o.firstName} ${o.lastName}`.trim()} at ${o.organisation.name}` : null }
+      }),
+      company: companies[0] ? { id: companies[0].id, status: companies[0].status, note: companies[0].note, fields: companies[0].fields, createdAt: companies[0].createdAt } : null,
+    }
+  }
+
+  /** Verify people: each picked row is added to the brand it was found for (or the given brand). */
+  async verifyMany(ids: string[], me: RequestUser, ip: string | null) {
+    const rows = await this.prisma.enrichmentResult.findMany({ where: { id: { in: [...new Set(ids)] } } })
+    const added: string[] = []
+    const failed: { name: string; reason: string }[] = []
+    for (const r of rows) {
+      if (!r.forBrandId) {
+        failed.push({ name: r.fullName, reason: "Not found for a brand: use Add to CRM and pick the brand." })
+        continue
+      }
+      try {
+        await this.add(r.id, { brandId: r.forBrandId }, me, ip)
+        added.push(r.fullName)
+      } catch (e) {
+        failed.push({ name: r.fullName, reason: e instanceof Error ? e.message : String(e) })
+      }
+    }
+    return {
+      added: added.length,
+      failed,
+      message: `${added.length} ${added.length === 1 ? "person" : "people"} verified and added.${failed.length ? ` ${failed.length} not added: ${failed.map((f) => `${f.name} (${f.reason})`).join("; ")}` : ""}`.slice(0, 1500),
+    }
+  }
+
+  /** Verify company details: fill only the brand's empty fields with what was picked. */
+  async applyCompany(id: string, pick: string[], me: RequestUser, ip: string | null) {
+    const row = await this.prisma.enrichmentCompany.findUnique({ where: { id } })
+    if (!row) throw notFound("Those company details")
+    if (row.status !== "found") throw badRequest(row.status === "applied" ? "Already verified." : "There are no details to verify.")
+    const f = (isObj(row.fields) ? row.fields : {}) as Record<string, string | null>
+    const brand = await this.prisma.brand.findUnique({ where: { id: row.brandId }, select: { id: true, name: true, description: true, linkedinUrl: true, homeCountry: true, archivedAt: true } })
+    if (!brand || brand.archivedAt) throw badRequest("That brand doesn't exist or was archived.")
+    const data: Prisma.BrandUpdateInput = {}
+    const changed: string[] = []
+    if (pick.includes("description") && f.description && !brand.description.trim()) {
+      data.description = f.description
+      changed.push("About")
+    }
+    if (pick.includes("linkedinUrl") && f.linkedinUrl && !brand.linkedinUrl) {
+      data.linkedinUrl = f.linkedinUrl.slice(0, 300)
+      changed.push("LinkedIn")
+    }
+    if (pick.includes("country") && f.countryCode && !brand.homeCountry) {
+      data.homeCountry = f.countryCode
+      changed.push("Home country")
+    }
+    await this.prisma.$transaction(async (tx) => {
+      if (changed.length) await tx.brand.update({ where: { id: brand.id }, data: { ...data, updatedById: me.id } })
+      await tx.enrichmentCompany.update({ where: { id }, data: { status: "applied", appliedAt: new Date(), appliedByLabel: actorLabel(me) } })
+    })
+    await this.audit.record({
+      actor: me,
+      section: SECTION,
+      action: changed.length ? `${brand.name}: verified Clay company details (${changed.join(", ")})` : `${brand.name}: verified Clay company details (no empty fields to fill)`,
+      entityType: "brand",
+      entityId: brand.id,
+      after: JSON.stringify(Object.fromEntries(Object.entries(f).filter(([, v]) => v))).slice(0, 2000),
+      ip,
+    })
+    return { changed, message: changed.length ? `Filled ${changed.join(", ")} on ${brand.name}.` : `Verified. ${brand.name} already had those fields, so nothing was changed.` }
+  }
+
+  async dismissCompany(id: string) {
+    const row = await this.prisma.enrichmentCompany.findUnique({ where: { id } })
+    if (!row) throw notFound("Those company details")
+    if (row.status === "applied") throw badRequest("Already verified.")
+    await this.prisma.enrichmentCompany.update({ where: { id }, data: { status: "dismissed" } })
+    return { ok: true }
   }
 
   // ---------------------------------------------------------------- Review

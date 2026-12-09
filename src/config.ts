@@ -53,6 +53,8 @@ export function readConfig() {
       workEmailRoutine: (env.CLAY_WORK_EMAIL_ROUTINE ?? "").trim(),
       /** The "Find People at Company" Clay-managed function's routine id. */
       peopleRoutine: (env.CLAY_PEOPLE_ROUTINE ?? "").trim(),
+      /** The "Enrich Company" Clay-managed function's routine id (company details for a brand). */
+      companyRoutine: (env.CLAY_COMPANY_ROUTINE ?? "").trim(),
     },
     seedAdminEmails: list(env.SEED_ADMIN_EMAILS),
     sessionDays: num(env.SESSION_DAYS, 7),
