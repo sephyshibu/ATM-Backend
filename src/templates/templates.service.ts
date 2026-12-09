@@ -444,12 +444,16 @@ export class TemplatesService {
   }
 
   /** What a brand gets: the template and version for each kind, the reason, and every email filled in. */
-  async forBrand(brandId: string) {
+  /** `opts.sequenceTemplateId`: another approved outreach template chosen at review instead of the matrix's. */
+  async forBrand(brandId: string, opts: { sequenceTemplateId?: string | null; kinds?: TemplateKind[] } = {}) {
     const v = await this.valuesFor(this.prisma, brandId)
     const reminderDays = await this.workTime.setting("booking.reminder_working_days", 3)
     const out = []
-    for (const kind of ["sequence", "booking"] as TemplateKind[]) {
-      const r = await this.resolve(this.prisma, v.brand, kind)
+    for (const kind of opts.kinds ?? (["sequence", "booking"] as TemplateKind[])) {
+      const r =
+        kind === "sequence" && opts.sequenceTemplateId
+          ? ({ ...(await this.named(opts.sequenceTemplateId, kind)), matchedBy: "chosen at review" } as unknown as Awaited<ReturnType<TemplatesService["resolve"]>>)
+          : await this.resolve(this.prisma, v.brand, kind)
       if (!r.template || !r.version) {
         out.push({ kind, template: null, version: null, matchedBy: null, tried: r.tried, steps: [], warnings: [`No ${kind === "sequence" ? "outreach" : "booking"} template fits this brand. Tried: ${r.tried.join("; ") || "nothing (the brand has no category)"}. Set one in Settings → Template matrix.`] })
         continue
@@ -464,7 +468,7 @@ export class TemplatesService {
             : `No touch-one observation, so ${rendered.usedFallbackOpening ? "the first email uses the back-up opening line (generic)" : "the first email has no opening line"}.`,
         )
       if (rendered.missing.length) warnings.push(`Empty: ${rendered.missing.join(", ")}. These show as ⟦…⟧ below; fill them on the brand, or give the field a fallback in the template ({{field|text}}).`)
-      if (r.matchedBy !== MATCH_ORDER[0].label && r.tried.length) warnings.push(`Nothing set for ${r.tried[0]}, so the template for ${r.matchedBy} is used.`)
+      if (r.matchedBy !== MATCH_ORDER[0].label && (r.matchedBy as string) !== "chosen at review" && r.tried.length) warnings.push(`Nothing set for ${r.tried[0]}, so the template for ${r.matchedBy} is used.`)
       // LinkedIn steps: lemlist skips them for a contact without a LinkedIn profile; a long note is refused.
       if (rendered.steps.some((s) => s.channel !== "email") && v.contact && !v.contact.linkedinUrl) warnings.push(`${v.contact.name} has no LinkedIn profile, so lemlist skips this sequence's LinkedIn steps. Add it on the contact.`)
       for (const s of rendered.steps) if (s.channel === "linkedin_invite" && s.body.length > INVITE_NOTE_MAX) warnings.push(`${s.name} (step ${s.step}): the filled-in note is ${s.body.length} characters, over LinkedIn's ${INVITE_NOTE_MAX}. Shorten it in the template.`)

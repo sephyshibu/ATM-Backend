@@ -178,6 +178,8 @@ export class PersonFields {
   @Transform(emptyToNull) @IsOptional() @IsString() @MaxLength(40) phone?: string | null
   @Transform(emptyToNull) @IsOptional() @IsString() @MaxLength(300) linkedinUrl?: string | null
   @Transform(emptyToNull) @IsOptional() @IsString() @MaxLength(2) country?: string | null
+  /** IANA time zone (e.g. Asia/Singapore); empty: the country's. */
+  @Transform(emptyToNull) @IsOptional() @IsString() @MaxLength(64) timezone?: string | null
   @Transform(emptyToNull) @IsOptional() @IsString() @MaxLength(40) buyingRoleCode?: string | null
   @Transform(emptyToNull) @IsOptional() @IsString() @MaxLength(40) consentCode?: string | null
   @Transform(trim) @IsOptional() @IsString() @MaxLength(5000) notes?: string

@@ -5,8 +5,10 @@ import type { Prisma } from "@prisma/client"
 
 import { AuditService } from "../audit/audit.service"
 import { badRequest, conflict, forbidden, notFound } from "../common/errors"
-import type { RequestUser } from "../common/request-user"
+import { actorLabel as actorLabelOf, type RequestUser } from "../common/request-user"
 import { appConfig } from "../config"
+import { clockIn, zoneFor, type ContactZone } from "../common/timezones"
+import { localDate, zonedToUtc } from "../jobs/clock"
 import { JobQueue } from "../jobs/job-queue.service"
 import { WorkTimeService } from "../jobs/work-time.service"
 import { JourneyService } from "../leads/journey.service"
@@ -47,6 +49,15 @@ import { LemlistClient, LemlistError } from "./lemlist-client"
 
 const SECTION = "Outreach"
 const PAUSE_KEY = "outreach.paused"
+/** The quiet period's own pause (Configuration → Quiet period), kept apart from "Pause all outreach". */
+const QUIET_KEY = "outreach.quiet"
+const showDay = (d: string) => new Date(`${d}T00:00:00Z`).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" })
+/** Nothing goes to lemlist in the quiet period: automatic sends wait for the resume day. */
+export class QuietPeriod extends Error {
+  constructor(readonly resume: string) {
+    super(`Quiet period: nothing is sent to lemlist until ${showDay(resume)} (Configuration → Quiet period).`)
+  }
+}
 const SENDER_KEY = "lemlist.sender"
 /** The CRM's sender: a lemlist user and, when picked, the one mailbox that sends (null: any of theirs). */
 type Sender = { userId: string; name: string; email: string; mailboxId?: string | null; mailboxEmail?: string | null }
@@ -86,7 +97,67 @@ const variantLabel = (variant: string) => {
   const v = parseVariant(variant)
   return v ? ` · ${v.reminders ? `${v.reminders} reminder${v.reminders === 1 ? "" : "s"}, ${v.waitDays} day${v.waitDays === 1 ? "" : "s"} apart` : "no reminders"}` : ""
 }
-const campaignName = (kind: Kind, templateName: string, version: number, variant = "") => `[ATM CRM] ${kind === "booking" ? "Booking · " : kind === "nurture" ? "Nurture · " : kind === "step" ? "Step · " : ""}${templateName} · v${version}${variantLabel(variant)}`.slice(0, 120)
+/**
+ * The contact's time zone, when it isn't the company's: "|tz=Asia/Singapore" on the variant. Contacts in another time
+ * zone get their own campaign, whose lemlist schedule runs in that time zone, so every email (not just the first)
+ * goes in their working hours. Contacts in the company time zone keep the campaigns they always used.
+ */
+const tzOfVariant = (variant: string) => /\|tz=([^~|]+)/.exec(variant)?.[1] ?? null
+const withTz = (variant: string, tz: string | null) => (tz ? `${variant}|tz=${tz}` : variant)
+const campaignName = (kind: Kind, templateName: string, version: number, variant = "") =>
+  `[ATM CRM] ${kind === "booking" ? "Booking · " : kind === "nurture" ? "Nurture · " : kind === "step" ? "Step · " : ""}${templateName} · v${version}${variantLabel(variant)}${extraLabel(variant)}${tzOfVariant(variant) ? ` · ${tzOfVariant(variant)}` : ""}`.slice(0, 120)
+/**
+ * Extra email steps added for a brand at review: "plus:3@2-4" = two more emails: one 3 days after template email 2
+ * (placed right after it), one 4 days after the email before it, at the end (no "@": at the end, as before). A
+ * different plan needs its own lemlist campaign; brands with the same plan share one (the wording is each lead's own,
+ * so the campaign holds no words).
+ */
+type Plus = { delay: number; after: number | null }
+const plusVariant = (extras: Plus[], templateSteps: number) =>
+  extras.length ? `plus:${extras.map((x) => (x.after == null || x.after >= templateSteps ? `${x.delay}` : `${x.delay}@${x.after}`)).join("-")}` : ""
+const parsePlus = (variant: string): Plus[] => {
+  const v = variant.split("~")[0].split("|")[0]
+  if (!/^plus:\d+(@\d+)?(-\d+(@\d+)?)*$/.test(v)) return []
+  return v.slice(5).split("-").map((part) => {
+    const [d, a] = part.split("@")
+    return { delay: Number(d), after: a === undefined ? null : Number(a) }
+  })
+}
+const extraLabel = (variant: string) => {
+  const n = parsePlus(variant).length
+  return n ? ` · +${n} email${n === 1 ? "" : "s"}` : ""
+}
+/** This brand's own wording for one of the template's emails (step = the template's email number). */
+export type StepEdit = { step: number; subject: string; body: string }
+type SeqStep = { channel?: string | null; name?: string; delayDays: number; subject: string; body: string }
+/** after: how many of the template's emails come before it (1 = right after email 1; empty = at the end). */
+export type ExtraStep = { subject: string; body: string; delayDays: number; after?: number | null }
+/**
+ * The template's steps with the extra emails put in place. The template's own order never changes; each extra goes
+ * after the template email it names (0 = before email 1, so it goes on the launch date; none = at the end).
+ */
+export function placeExtras<T, X>(base: T[], extras: X[], afterOf: (x: X) => number | null | undefined): (T | X)[] {
+  const at = (x: X) => {
+    const a = afterOf(x)
+    return a == null ? base.length : Math.max(0, Math.min(base.length, Math.round(a)))
+  }
+  const out: (T | X)[] = []
+  for (let i = 0; i <= base.length; i++) {
+    if (i > 0) out.push(base[i - 1])
+    out.push(...extras.filter((x) => at(x) === i))
+  }
+  return out
+}
+/**
+ * The waits when extra emails come before the template's email 1: the first email goes on the launch date, and each
+ * of those leading extras' days is the wait before the email after it (so email 1 follows the extra by those days).
+ */
+export function leadWaits<T extends { delayDays: number }>(steps: T[], isExtra: (s: T) => boolean): T[] {
+  let m = 0
+  while (m < steps.length && isExtra(steps[m])) m++
+  if (!m) return steps
+  return steps.map((s, i) => (i === 0 ? { ...s, delayDays: 0 } : i <= m ? { ...s, delayDays: steps[i - 1].delayDays } : s))
+}
 /** Where a lead must be to get each kind: the outreach sequence at Target, the booking emails at Warm. */
 const STAGE_FOR: Record<Kind, string> = { sequence: "target", booking: "warm", nurture: "warm", step: "custom" }
 /** Where a lead must be for each kind: at its stage with no side lane, or (nurture) in the Nurture lane. */
@@ -147,6 +218,7 @@ export class OutreachService implements OnModuleInit {
 
   onModuleInit() {
     this.queue.register("lemlist.push", "Send a lead to lemlist", (p) => this.pushJob(String(p.sendId ?? "")))
+    this.queue.register("outreach.release", "Launch a reviewed lead on its launch date", (p) => this.releaseJob(String(p.releaseId ?? ""), Number(p.token ?? -1)))
     this.queue.register("lemlist.event", "Apply a lemlist event", (p) => this.eventJob(String(p.eventId ?? "")))
     this.queue.register("lemlist.pause_company", "Pause a company's leads in lemlist", (p) => this.pauseCompanyJob(String(p.organisationId ?? "")))
     this.queue.register("lemlist.auto_push", "Send a lead that reached Target to lemlist", (p) => this.autoPushJob(String(p.leadId ?? ""), "sequence", p.manual === true, null, Number(p.waits ?? 0)))
@@ -159,6 +231,8 @@ export class OutreachService implements OnModuleInit {
     this.queue.addSchedule({ name: "lemlist.no_reply_check", label: "Daily check: no reply after the sequence", timeSetting: "jobs.lanes_tick_time", defaultTime: "06:00" })
     this.queue.register("lemlist.stop_lead", "Stop a lead's lemlist emails", (p) => this.stopLeadJob(String(p.leadId ?? ""), String(p.why ?? "")))
     this.queue.register("lemlist.pause_all", "Pause or resume every ATM campaign in lemlist", (p) => this.pauseAllJob(p.paused === true))
+    this.queue.register("outreach.quiet_check", "Quiet period: pause the ATM campaigns in lemlist, or start them again", () => this.quietCheck())
+    this.queue.addSchedule({ name: "outreach.quiet_check", label: "Daily check: quiet period (pause or resume lemlist)", timeSetting: "jobs.quiet_check_time", defaultTime: "00:05" })
   }
 
   // ================================================================ State
@@ -334,6 +408,57 @@ export class OutreachService implements OnModuleInit {
     return `${campaigns.length} ${campaigns.length === 1 ? "campaign" : "campaigns"} ${paused ? "paused" : "started again"}.`
   }
 
+  // ================================================================ Quiet period
+
+  /** Today's quiet period (company time zone), or null. */
+  async quietToday() {
+    return this.workTime.quietOn(localDate(new Date(), await this.workTime.timezone()))
+  }
+
+  /**
+   * Daily (just after midnight, and when the backend starts late): in the quiet period, every running ATM campaign is
+   * paused in lemlist; on the resume day they start again and each contact carries on from where it stopped.
+   * Campaigns someone paused with "Pause all outreach" stay paused until that is resumed.
+   */
+  private async quietCheck() {
+    const quiet = await this.quietToday()
+    const st = await this.state<{ on: boolean }>(QUIET_KEY)
+    if (quiet) {
+      const campaigns = await this.prisma.lemlistCampaign.findMany({ where: { state: { in: ["ready", "needs_launch"] } } })
+      let n = 0
+      for (const c of campaigns) {
+        await this.lemlist.call("POST", `/campaigns/${encodeURIComponent(c.lemlistCampaignId)}/pause`)
+        await this.prisma.lemlistCampaign.update({ where: { id: c.id }, data: { state: "quiet" } })
+        n++
+      }
+      if (!st?.on) {
+        await this.setState(this.prisma, QUIET_KEY, { on: true, from: quiet.from, resume: quiet.resume, at: new Date().toISOString() }, AUTO_LABEL)
+        await this.audit.record({ actor: { label: AUTO_LABEL }, section: SECTION, action: `Quiet period started: ${n} campaign${n === 1 ? "" : "s"} paused in lemlist until ${showDay(quiet.resume)}`, entityType: "integration", entityId: QUIET_KEY, ip: null })
+      }
+      return `Quiet period until ${showDay(quiet.resume)}: ${n} campaign${n === 1 ? "" : "s"} paused.`
+    }
+    const held = await this.prisma.lemlistCampaign.findMany({ where: { state: "quiet" } })
+    if (!held.length && !st?.on) return "Not in the quiet period."
+    const manual = await this.paused()
+    const problems: string[] = []
+    for (const c of held) {
+      if (manual) {
+        await this.prisma.lemlistCampaign.update({ where: { id: c.id }, data: { state: "paused" } })
+        continue
+      }
+      const problem = await this.launch(c.lemlistCampaignId)
+      if (problem) {
+        problems.push(`${c.name}: ${problem}`)
+        continue
+      }
+      await this.prisma.lemlistCampaign.update({ where: { id: c.id }, data: { state: "ready" } })
+    }
+    await this.setState(this.prisma, QUIET_KEY, { on: false, at: new Date().toISOString() }, AUTO_LABEL)
+    await this.audit.record({ actor: { label: AUTO_LABEL }, section: SECTION, action: manual ? `Quiet period over: ${held.length} campaign(s) stay paused ("Pause all outreach" is on)` : `Quiet period over: ${held.length - problems.length} campaign(s) started again in lemlist`, entityType: "integration", entityId: QUIET_KEY, reason: problems.join("\n") || null, ip: null })
+    if (problems.length) throw new Error(problems.join("; "))
+    return manual ? `${held.length} campaign(s) stay paused (Pause all is on).` : `${held.length} campaign(s) started again.`
+  }
+
   // ================================================================ Company stop
 
   async stopCompany(organisationId: string, stop: boolean, reason: string | undefined, me: RequestUser, ip: string | null) {
@@ -374,6 +499,7 @@ export class OutreachService implements OnModuleInit {
     try {
       return (await this.pushIn(leadId, me, ip, kind)).send
     } catch (e) {
+      if (e instanceof QuietPeriod) throw badRequest(e.message)
       // Waiting for the email check: not an error. The send is queued to go by itself once the check passes.
       if (!(e instanceof EmailCheckPending)) throw e
       await this.retryAfterCheck(leadId, kind, true, null, 0, me.id)
@@ -382,15 +508,17 @@ export class OutreachService implements OnModuleInit {
   }
 
   /** The job that sends `kind` for a lead, again in a minute: a send waiting for its email check. */
-  private async retryAfterCheck(leadId: string, kind: Kind, manual: boolean, stageId: string | null, waits: number, createdById: string | null = null) {
+  private async retryAfterCheck(leadId: string, kind: Kind, manual: boolean, stageId: string | null, waits: number, createdById: string | null = null, runAt?: Date) {
     const job = kind === "booking" ? "lemlist.booking_push" : kind === "nurture" ? "lemlist.nurture_push" : kind === "step" ? "lemlist.step_push" : "lemlist.auto_push"
-    await this.queue.enqueue(job, { leadId, manual, waits: waits + 1, ...(stageId ? { stageId } : {}) }, { runAt: new Date(Date.now() + 60_000), maxAttempts: 3, createdById })
+    await this.queue.enqueue(job, { leadId, manual, waits: waits + 1, ...(stageId ? { stageId } : {}) }, { runAt: runAt ?? new Date(Date.now() + 60_000), maxAttempts: 3, createdById })
   }
 
   /** The push itself. `me` is null when "Send automatically" sends it. `already` = it was in lemlist (or queued) before. */
   private async pushIn(leadId: string, me: RequestUser | null, ip: string | null, kind: Kind = "sequence", stageId: string | null = null) {
     if (!this.lemlist.configured) throw badRequest("lemlist isn't connected: add LEMLIST_API_KEY to the backend .env.")
     if (await this.paused()) throw badRequest("All outreach is paused (Settings → Outreach).")
+    const quiet = await this.quietToday()
+    if (quiet) throw new QuietPeriod(quiet.resume)
     if (!(await this.state(SENDER_KEY))) throw badRequest("Pick the lemlist sender first (Settings → Outreach).")
     const lead = await this.prisma.lead.findUnique({ where: { id: leadId }, include: { brand: { include: { organisation: true } } } })
     if (!lead) throw notFound("That lead")
@@ -402,15 +530,47 @@ export class OutreachService implements OnModuleInit {
     const rowKind = kind === "step" ? stepKey(stageId!) : kind
     const existing = await this.prisma.outreachSend.findUnique({ where: { leadId_kind: { leadId, kind: rowKind } } })
     if (existing && existing.status !== "failed") return { send: this.sendView(existing), already: true, campaign: campaignName(kind, existing.templateName, existing.version, existing.variant) }
+    // Review before sending (the outreach sequence only): it goes once someone approved it, on its launch date. A person
+    // sending by hand ("Send to lemlist", which needs the approval permission) launches it now, with the review's choices.
+    const release = kind === "sequence" ? await this.prisma.outreachRelease.findFirst({ where: { leadId, status: { in: ["review", "scheduled"] } }, orderBy: { createdAt: "desc" } }) : null
+    if (kind === "sequence" && !me) {
+      if (!release) {
+        await this.prisma.outreachRelease.create({ data: { leadId, brandId: lead.brandId, status: "review", note: "Queued before review was required" } })
+        throw new Error(`${lead.brand.name} is waiting for review (Review & launch).`)
+      }
+      if (release.status === "review") throw new Error(`${lead.brand.name} is waiting for review (Review & launch).`)
+    }
+    const extra = ((release?.extraSteps ?? []) as ExtraStep[]).filter((x) => x && (x.subject || x.body))
     // The lead's pipeline stage may name the template and, for booking emails, the reminder rule.
     const act = kind === "step" ? await this.stepAction(stageId!) : await this.stageAction(lead.pipelineId, kind)
     if (kind === "step" && !act) throw badRequest("That pipeline step sends no email sequence.")
-    const variant = act?.type === "booking_emails" && kind === "booking" ? bookingVariant(act) : kind === "step" ? STEP_VARIANT : ""
+    let variant = act?.type === "booking_emails" && kind === "booking" ? bookingVariant(act) : kind === "step" ? STEP_VARIANT : ""
     // Nurture: the outreach-sequence template the Warm stage names for it.
     const nurtureTemplate = kind === "nurture" && act?.type === "booking_emails" ? act.nurtureTemplate : null
     if (kind === "nurture" && (!nurtureTemplate || nurtureTemplate === "none")) throw badRequest(`${lead.brand.name}'s pipeline sends no nurture emails.`)
-    const p = await this.templates.forPush(lead.brandId, kind === "booking" ? "booking" : "sequence", kind === "nurture" ? nurtureTemplate : act && (act.type === "email_sequence" || act.type === "booking_emails") && act.template !== "matrix" ? act.template : null)
+    const p = await this.templates.forPush(
+      lead.brandId,
+      kind === "booking" ? "booking" : "sequence",
+      kind === "nurture" ? nurtureTemplate : release?.templateId ? release.templateId : act && (act.type === "email_sequence" || act.type === "booking_emails") && act.template !== "matrix" ? act.template : null,
+    )
     if (!p.ok) throw badRequest(`${lead.brand.name} can't be sent yet: ${p.problems.join(" ")}`)
+    // The contact's time zone: the launch date's working day starts in their time zone, not the company's.
+    const zone = kind === "sequence" ? await this.zoneOfPerson(p.contact.id) : null
+    if (kind === "sequence" && !me && release?.launchDate) {
+      const at = await this.launchAt(release.launchDate, zone!.tz)
+      if (at.getTime() > Date.now() + 60_000) throw new Error(`${lead.brand.name} is scheduled for ${release.launchDate}, ${clockIn(at, zone!.tz).time} ${zone!.tz} time.`)
+    }
+    // The review's choices: this brand's own wording, the extra emails in their places, threaded subjects.
+    const edits = ((release?.stepEdits ?? []) as StepEdit[]).filter((e) => e && (e.subject || e.body))
+    if (extra.length || edits.length) {
+      const templateSteps = p.steps.length
+      const r = await this.reviewedSteps(lead.brandId, p.steps, extra, edits)
+      if (r.missing.length) throw badRequest(`${lead.brand.name}'s reviewed emails have empty fields: ${r.missing.join(", ")}.`)
+      if (r.steps.length > 15) throw badRequest("A sequence can have at most 15 steps, extra emails included.")
+      p.steps = r.steps
+      if (extra.length) variant = plusVariant(extra.map((e) => ({ delay: Math.max(1, Math.round(e.delayDays || 1)), after: e.after ?? null })), templateSteps)
+    }
+    if (zone && zone.tz !== (await this.workTime.timezone())) variant = withTz(variant, zone.tz)
     const email = p.contact.email!.trim().toLowerCase()
     // One email, one brand: never sent for a second brand, whatever the campaign (another contact may hold the same
     // email from before this rule, or the email was sent for a brand it has since left).
@@ -460,11 +620,43 @@ export class OutreachService implements OnModuleInit {
     const send = await this.prisma.$transaction(async (tx) => {
       const data = { brandId: lead.brandId, personId: p.contact.id, email, variant, templateVersionId: p.versionId, templateName: p.templateName, version: p.version, variables, status: "queued", error: null }
       const row = existing ? await tx.outreachSend.update({ where: { id: existing.id }, data }) : await tx.outreachSend.create({ data: { ...data, leadId, kind: rowKind, createdById: me?.id ?? null } })
+      if (release) await tx.outreachRelease.update({ where: { id: release.id }, data: { status: "released", releasedAt: new Date(), error: null, ...(me && release.status === "review" ? { approvedById: me.id, approvedByLabel: actorLabelOf(me), approvedAt: new Date() } : {}) } })
       await this.queue.enqueue("lemlist.push", { sendId: row.id }, { db: tx, createdById: me?.id ?? null, maxAttempts: 6 })
       await this.audit.record({ actor: me ?? { label: AUTO_LABEL }, section: SECTION, action: `${lead.brand.name}: ${kind === "sequence" ? "sent to lemlist" : `${KIND_WORDS[kind]} sent to lemlist`} (${p.templateName} v${p.version})`, entityType: "lead", entityId: leadId, after: `To ${p.contact.name} <${email}>${p.usedFallbackOpening ? "\nNo verified touch-one: back-up opening line used." : ""}${checked.note ? `\n${checked.note}` : ""}${linkedinNote}`, ip }, tx)
       return row
     })
     return { send: this.sendView(send), already: false, campaign: campaignName(kind, p.templateName, p.version, variant) }
+  }
+
+  /**
+   * The outreach sequence as reviewed: the template's emails with this brand's own wording, the extra emails in their
+   * places, the waits, and (when an extra email goes first) the reply subjects following that first email's subject.
+   */
+  async reviewedSteps<T extends SeqStep>(brandId: string, base: T[], extra: ExtraStep[], edits: StepEdit[]) {
+    const render = (steps: { subject: string; body: string; delayDays: number }[]) =>
+      steps.length ? this.templates.preview("sequence", { brandId, steps: steps.map((x) => ({ channel: "email", subject: x.subject, body: x.body, delayDays: x.delayDays })), openingFallback: "" } as never) : null
+    const own = edits.filter((e) => base[e.step - 1] && (base[e.step - 1].channel ?? "email") === "email" && (e.subject || e.body))
+    const [ed, ex] = await Promise.all([render(own.map((e) => ({ subject: e.subject, body: e.body, delayDays: base[e.step - 1].delayDays }))), render(extra)])
+    const withEdits = base.map((s, i) => {
+      const k = own.findIndex((e) => e.step === i + 1)
+      const r = k >= 0 ? ed?.steps[k] : null
+      return { ...s, ...(r ? { subject: r.subject, body: r.body } : {}), extra: false, edited: !!r, after: null as number | null }
+    })
+    const extras = (ex?.steps ?? []).map((s, i) => ({ ...withEdits[0], channel: "email", name: `Extra email ${i + 1}`, delayDays: extra[i].delayDays, subject: s.subject, body: s.body, extra: true, edited: false, after: extra[i].after ?? null }))
+    const steps = leadWaits(placeExtras(withEdits, extras, (x) => x.after), (x) => x.extra)
+    // An extra email first: the template's replies ("Re: …", and its email 1) answer the new first email instead.
+    if (steps[0]?.extra) {
+      const first = steps[0].subject.replace(/^re:\s*/i, "").trim()
+      const tplFirst = base[0]?.subject
+      for (let i = 1; i < steps.length; i++) {
+        const s = steps[i]
+        if ((s.channel ?? "email") !== "email") continue
+        if (/^re:/i.test(s.subject) || (!s.extra && !s.edited && s.subject === tplFirst)) steps[i] = { ...s, subject: `Re: ${first}` }
+      }
+    }
+    const missing = [...(ed?.missing ?? []).map((m: string) => `edited emails: ${m}`), ...(ex?.missing ?? []).map((m: string) => `extra emails: ${m}`)]
+    const problems: string[] = [...(ed?.problems ?? []), ...(ex?.problems ?? [])]
+    return { steps: steps.map((s, i) => ({ ...s, step: i + 1 })), missing, problems }
   }
 
   /** Many leads at once. Each goes into the campaign of its own template; leads sharing a template share a campaign. */
@@ -485,6 +677,52 @@ export class OutreachService implements OnModuleInit {
     return { queued: results.filter((r) => r.ok && !r.already).length, already: results.filter((r) => r.already).length, refused: results.filter((r) => !r.ok).length, campaigns, results }
   }
 
+  /** When a launch date's emails go: the start of the working day in the company time zone (or now, if that's past). */
+  async launchAt(date: string, contactTz?: string | null) {
+    const tz = contactTz || (await this.workTime.timezone())
+    const start = String(await this.workTime.setting("company.work_start", "09:00"))
+    return zonedToUtc(date, /^\d{2}:\d{2}$/.test(start) ? start : "09:00", tz)
+  }
+
+  /** A contact's time zone: set on the contact, else their country's, else the company's. */
+  async zoneOfPerson(personId: string | null | undefined): Promise<ContactZone> {
+    const person = personId ? await this.prisma.person.findUnique({ where: { id: personId }, select: { timezone: true, country: true } }) : null
+    return zoneFor(person, await this.workTime.timezone())
+  }
+
+  /** A reviewed lead's launch date has come: its outreach goes to lemlist (unless it was changed since approval). */
+  private async releaseJob(releaseId: string, token: number) {
+    const r = await this.prisma.outreachRelease.findUnique({ where: { id: releaseId } })
+    if (!r || r.status !== "scheduled" || r.token !== token) return "Changed or cancelled since it was approved; not sent."
+    // A launch date in the quiet period (or reached during it): it moves to the resume day, still approved.
+    const quiet = (r.launchDate ? await this.workTime.quietOn(r.launchDate) : null) ?? (await this.quietToday())
+    if (quiet) {
+      const p = await this.templates.forPush(r.brandId, "sequence", r.templateId)
+      const zone = await this.zoneOfPerson(p.ok ? p.contact.id : null)
+      await this.prisma.outreachRelease.update({ where: { id: releaseId }, data: { launchDate: quiet.resume, error: null } })
+      await this.queue.enqueue("outreach.release", { releaseId, token }, { runAt: await this.launchAt(quiet.resume, zone.tz), maxAttempts: 3 })
+      await this.audit.record({ actor: { label: AUTO_LABEL }, section: SECTION, action: `Launch moved to ${showDay(quiet.resume)}: ${r.launchDate} is in the quiet period`, entityType: "lead", entityId: r.leadId, ip: null })
+      return `Quiet period: moved to ${showDay(quiet.resume)}.`
+    }
+    // Goes at the start of the contact's working day. If the contact (or their time zone) changed since approval, the
+    // send moves to the new contact's time.
+    if (r.launchDate) {
+      const p = await this.templates.forPush(r.brandId, "sequence", r.templateId)
+      if (p.ok) {
+        const zone = await this.zoneOfPerson(p.contact.id)
+        const at = await this.launchAt(r.launchDate, zone.tz)
+        if (at.getTime() > Date.now() + 60_000) {
+          await this.queue.enqueue("outreach.release", { releaseId, token }, { runAt: at, maxAttempts: 3 })
+          return `Waits for ${clockIn(at, zone.tz).time} ${zone.tz} time (the contact's working day).`
+        }
+      }
+    }
+    const out = await this.autoPushJob(r.leadId, "sequence", true)
+    const after = await this.prisma.outreachRelease.findUnique({ where: { id: releaseId } })
+    if (after?.status === "scheduled" && !/waiting for the email check/.test(out)) await this.prisma.outreachRelease.update({ where: { id: releaseId }, data: { error: out.slice(0, 500) } })
+    return out
+  }
+
   /** Queued by the journey: a lead reached Target ("sequence"), or its reply was marked Interested ("booking"). */
   private async autoPushJob(leadId: string, kind: Kind, manual = false, stageId: string | null = null, waits = 0) {
     const lead = await this.prisma.lead.findUnique({ where: { id: leadId }, include: { brand: { select: { name: true } } } })
@@ -498,6 +736,11 @@ export class OutreachService implements OnModuleInit {
       const r = await this.pushIn(leadId, null, null, kind, stageId)
       return r.already ? `${lead.brand.name}: ${what} already sent.` : `${lead.brand.name}: ${what} queued for lemlist.`
     } catch (e) {
+      // The quiet period: it goes on the resume day, at the start of the working day.
+      if (e instanceof QuietPeriod) {
+        await this.retryAfterCheck(leadId, kind, manual, stageId, waits - 1, null, await this.launchAt(e.resume))
+        return `${lead.brand.name}: quiet period; waits until ${showDay(e.resume)}.`
+      }
       // The email check is still running: try again in a minute (for up to about 20 minutes).
       if (e instanceof EmailCheckPending && waits < 20) {
         await this.retryAfterCheck(leadId, kind, manual, stageId, waits)
@@ -633,7 +876,7 @@ export class OutreachService implements OnModuleInit {
     if (c && c.state !== "creating" && (await this.retireIfGone(c.lemlistCampaignId))) c = null
     if (!c) {
       // Made without auto-review: it's switched on below (autoReviewOn), where lemlist's tracking rule can be met.
-      const made = await this.lemlist.call<{ _id: string; sequenceId?: string }>("POST", "/campaigns", { name, timezone: await this.workTime.timezone() })
+      const made = await this.lemlist.call<{ _id: string; sequenceId?: string }>("POST", "/campaigns", { name, timezone: tzOfVariant(variant) ?? (await this.workTime.timezone()) })
       // Saved straight away, so a retry continues this campaign instead of making another.
       c = await this.prisma.lemlistCampaign.create({ data: { templateVersionId: versionId, variant, lemlistCampaignId: made._id, sequenceId: made.sequenceId ?? null, name } })
     }
@@ -742,7 +985,15 @@ export class OutreachService implements OnModuleInit {
       return "Not sent: the lead moved or the company is stopped."
     }
     const version = await this.prisma.emailTemplateVersion.findUnique({ where: { id: s.templateVersionId } })
-    const vsteps = (version?.steps as { channel?: string; delayDays: number }[]) ?? []
+    const plus = parsePlus(s.variant)
+    const vsteps = leadWaits(
+      placeExtras(
+        (version?.steps as { channel?: string; delayDays: number }[]) ?? [],
+        plus.map((d) => ({ channel: "email", delayDays: d.delay, after: d.after, isExtra: true })),
+        (x) => x.after,
+      ) as { channel?: string; delayDays: number; isExtra?: boolean }[],
+      (x) => !!x.isExtra,
+    )
     let delays = vsteps.map((x) => x.delayDays)
     // Booking: the email straight away, the reminder after the configured working days (lemlist counts its sending days).
     // A pipeline rule: email 1, then each reminder after its days. Otherwise: the email, then the reminder after the

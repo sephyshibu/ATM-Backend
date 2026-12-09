@@ -1,7 +1,7 @@
 import { Injectable } from "@nestjs/common"
 
 import { PrismaService } from "../prisma/prisma.service"
-import { WorkCalendar } from "./clock"
+import { addDays, WorkCalendar } from "./clock"
 
 // Reads the Configuration values the clocks and schedules use (the newest version of each), and builds the
 // company's working calendar. Cached for 30 seconds, so a change in Settings takes effect within a minute.
@@ -47,6 +47,38 @@ export class WorkTimeService {
     } catch {
       return "Asia/Kolkata"
     }
+  }
+
+  /**
+   * The quiet period (Configuration → Quiet period) that a date falls in, as real dates: no emails from `from`; the
+   * last quiet day `until`; emails start again on `resume`. A date counts as quiet from `from` up to the day before
+   * `resume` (campaigns stay paused until then). Null: not quiet, or the period isn't set.
+   */
+  async quietOn(date: string): Promise<{ from: string; until: string; resume: string } | null> {
+    await this.load()
+    const md = (k: string, d: string) => {
+      const v = String(this.cacheValue(k) ?? d)
+      return /^\d{2}-\d{2}$/.test(v) ? v : null
+    }
+    const start = md("quiet.start", "12-22")
+    const end = md("quiet.end", "01-01")
+    const resume = md("quiet.resume", "01-05")
+    if (!start || !end || !/^\d{4}-\d{2}-\d{2}$/.test(date)) return null
+    const y = Number(date.slice(0, 4))
+    for (const sy of [y - 1, y]) {
+      const from = `${sy}-${start}`
+      const uy = end >= start ? sy : sy + 1
+      const until = `${uy}-${end}`
+      // Emails start again on the resume day (the first one after the last quiet day); none set: the day after.
+      let back = resume ? `${uy}-${resume}` : addDays(until, 1)
+      if (back <= until) back = `${uy + 1}-${resume}`
+      if (date >= from && date < back) return { from, until, resume: back }
+    }
+    return null
+  }
+
+  private cacheValue(key: string) {
+    return this.cache?.values.get(key)
   }
 
   async calendar() {

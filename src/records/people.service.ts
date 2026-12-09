@@ -6,6 +6,7 @@ import { badRequest, conflict, notFound } from "../common/errors"
 import type { RequestUser } from "../common/request-user"
 import { JobQueue } from "../jobs/job-queue.service"
 import { PrismaService } from "../prisma/prisma.service"
+import { validZone } from "../common/timezones"
 import { archiveData, checkCountry, checkListCode, describe, emailOwner, listLabels, normaliseEmail, normaliseUrl, restoreData, showCountry } from "./records-common"
 import { CustomFieldsService, type CustomValues } from "./custom-fields.service"
 import { FieldRulesService } from "./field-rules.service"
@@ -84,6 +85,10 @@ export class PeopleService {
     if (dto.phone !== undefined) data.phone = dto.phone
     if (dto.linkedinUrl !== undefined) data.linkedinUrl = normaliseUrl(dto.linkedinUrl, "LinkedIn")
     if (dto.country !== undefined) data.country = checkCountry(dto.country, "Country")
+    if (dto.timezone !== undefined) {
+      if (dto.timezone && !validZone(dto.timezone)) throw badRequest("Pick a time zone from the list.")
+      data.timezone = dto.timezone || null
+    }
     if (dto.buyingRoleCode !== undefined) data.buyingRoleCode = (await checkListCode(db, "buying_role", dto.buyingRoleCode, current?.buyingRoleCode, "Buying role")).code
     if (dto.consentCode !== undefined) data.consentCode = (await checkListCode(db, "consent_basis", dto.consentCode, current?.consentCode, "Consent")).code
     if (dto.notes !== undefined) data.notes = dto.notes
@@ -122,6 +127,7 @@ export class PeopleService {
       { label: "Phone", before: before.phone, after: pick("phone") },
       { label: "LinkedIn", before: before.linkedinUrl, after: pick("linkedinUrl") },
       { label: "Country", before: before.country, after: pick("country"), show: showCountry },
+      { label: "Time zone", before: before.timezone, after: pick("timezone") },
       { label: "Buying role", before: before.buyingRoleCode, after: pick("buyingRoleCode"), show: label(roles) },
       { label: "Consent", before: before.consentCode, after: pick("consentCode"), show: label(consent) },
       { label: "Notes", before: before.notes, after: pick("notes") },

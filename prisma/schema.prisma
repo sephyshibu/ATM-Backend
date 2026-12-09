@@ -384,6 +384,8 @@ model Person {
   phone          String?
   linkedinUrl    String?   @map("linkedin_url")
   country        String?
+  /// IANA time zone set by hand (e.g. Asia/Singapore). Empty: the one their country uses, else the company's.
+  timezone       String?
   buyingRoleCode String?   @map("buying_role_code")
   consentCode    String?   @map("consent_code")
   notes          String    @default("")
@@ -1411,4 +1413,37 @@ model EnrichmentCompany {
   @@index([brandId])
   @@index([runId])
   @@map("enrichment_company")
+}
+
+/// Review before sending: one per lead's outreach. A lead reaching Target waits here (review) until someone with
+/// "Approve the weekly batch" checks every email, may switch the template or add email steps, picks the launch date
+/// and approves (scheduled). The first email goes to lemlist on the launch date (released).
+model OutreachRelease {
+  id              String    @id @default(uuid()) @db.Uuid
+  leadId          String    @map("lead_id") @db.Uuid
+  brandId         String    @map("brand_id") @db.Uuid
+  /// review | scheduled | released | cancelled
+  status          String    @default("review")
+  /// Another approved outreach template instead of the one the matrix picks (null: the matrix).
+  templateId      String?   @map("template_id") @db.Uuid
+  /// Extra email steps for this brand only, after the template's: [{ subject, body, delayDays }].
+  extraSteps      Json      @default("[]") @map("extra_steps")
+  /// This brand's own wording for template emails: [{ step, subject, body }]. The template itself is never changed.
+  stepEdits       Json      @default("[]") @map("step_edits")
+  /// The day the first email goes out (YYYY-MM-DD, company time zone).
+  launchDate      String?   @map("launch_date")
+  /// Bumped on every approval or change, so a scheduled send from before a change doesn't go.
+  token           Int       @default(0)
+  note            String?
+  error           String?
+  approvedById    String?   @map("approved_by_id") @db.Uuid
+  approvedByLabel String?   @map("approved_by_label")
+  approvedAt      DateTime? @map("approved_at")
+  releasedAt      DateTime? @map("released_at")
+  createdAt       DateTime  @default(now()) @map("created_at")
+  updatedAt       DateTime  @updatedAt @map("updated_at")
+
+  @@index([leadId])
+  @@index([status])
+  @@map("outreach_release")
 }

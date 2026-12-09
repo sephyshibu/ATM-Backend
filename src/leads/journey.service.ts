@@ -139,7 +139,10 @@ export class JourneyService {
     // A step that sends its own emails is finished by an Interested reply, not by a click on "Next step".
     const replyStep = this.sendsSequence(stage)
     const replied = l.flags.includes("reply_received")
+    // Review & launch: where this lead's outreach is (waiting for review, scheduled, sent, or not sent).
+    const rel = await this.prisma.outreachRelease.findFirst({ where: { leadId: l.id }, orderBy: { createdAt: "desc" } })
     return {
+      release: rel ? { id: rel.id, status: rel.status, launchDate: rel.launchDate, approvedBy: rel.approvedByLabel?.replace(/\s*<[^>]*>$/, "") ?? null, releasedAt: rel.releasedAt, note: rel.note, error: rel.error } : null,
       id: pl.id,
       name: pl.name,
       status: pl.status,
@@ -147,7 +150,7 @@ export class JourneyService {
       stage: stage ? { id: stage.id, name: stage.name, type: stage.type, description: stage.description, actions: ((stage.actions ?? []) as StageAction[]).map((a) => a.type) } : null,
       checklist: list && list.type === "checklist" ? list.items.map((item) => { const t = ticks.find((x) => x.item === item); return { item, done: !!t, by: t?.doneByLabel ?? null, at: t?.doneAt ?? null } }) : [],
       /** "Next step" (a custom step), or "Start outreach" at the end of the Target part; `missing` = an override. */
-      next: next && replyStep && !replied ? null : next && replyStep ? { id: next.id, name: `Reply: Interested → ${next.name}`, description: `An Interested reply to this step's emails (marked Interested in lemlist, it moves by itself): on to ${next.name}.`, moveKey: PIPELINE_NEXT } : next ? { id: next.id, name: `Next step: ${next.name}`, description: next.description, moveKey: PIPELINE_NEXT } : outreach ? { id: "outreach", name: "Start outreach (lemlist)", description: "The Target steps are done: the outreach sequence goes to lemlist, and the first email moves the lead to Contacted.", moveKey: PIPELINE_NEXT } : null,
+      next: next && replyStep && !replied ? null : next && replyStep ? { id: next.id, name: `Reply: Interested → ${next.name}`, description: `An Interested reply to this step's emails (marked Interested in lemlist, it moves by itself): on to ${next.name}.`, moveKey: PIPELINE_NEXT } : next ? { id: next.id, name: `Next step: ${next.name}`, description: next.description, moveKey: PIPELINE_NEXT } : outreach ? { id: "outreach", name: "Send for review", description: "The Target steps are done: the outreach goes to Review & launch, where it's read, given a launch date and approved before anything is sent to lemlist.", moveKey: PIPELINE_NEXT } : null,
       missing,
       /** At a step that sends its own emails: what moves the lead on from here. */
       waitingReply: replyStep && !l.lane && !isClosed(l) ? (replied ? `A reply came in to this step's emails: mark its outcome. Interested: on to ${next?.name ?? "the next stage"} (the button below). Not now: Nurture. Not interested: Disqualified.` : `Waiting for a reply to this step's emails: the reply buttons appear when lemlist reports one (or record "Reply received" from the ⋯ menu). Marked Interested in lemlist, it moves on to ${next?.name ?? "the next stage"} by itself.`) : null,
@@ -257,9 +260,9 @@ export class JourneyService {
       where: { id: l.id },
       data: { stage: to.stage, lane: to.lane, laneUntil: toUntil, flags, pipelineId, pipelineStageId: stageId, ...(stageChanged || to.lane !== l.lane || stageId !== l.pipelineStageId ? { stageChangedAt: new Date() } : {}), closedAt: closed ? (l.closedAt ?? new Date()) : null },
     })
-    // Stage actions (Settings → Pipelines). The email sequence on the Target stage: a lead arriving at Target is
-    // queued for lemlist with this move (so the job only exists if the move commits) and runs 5 minutes later, so a
-    // mistaken move can be taken back. Undoing back to Target doesn't send.
+    // Stage actions (Settings → Pipelines). The email sequence on the Target stage: a lead arriving at Target waits for
+    // review (Review & launch): someone with "Approve the weekly batch" reads every email, picks the launch
+    // date and approves; nothing goes to lemlist before that. Undoing back to Target doesn't queue it again.
     const entered = stageId && stageId !== l.pipelineStageId && !to.lane && move.kind !== "undo" ? await db.pipelineStage.findUnique({ where: { id: stageId } }) : null
     const actions = ((entered?.actions ?? []) as StageAction[]).map((a) => a.type)
     // Forward in the pipeline (from a live stage to a later one): the booking emails and a step's sequence only go out
@@ -270,7 +273,7 @@ export class JourneyService {
     // the pipeline is finished (stageDone, or "Start outreach" on the lead).
     if (entered && to.stage === "target" && !(l.stage === "target" && !l.lane) && actions.includes("email_sequence")) {
       const waits = this.hasRequirements(entered) || !!(await this.pipelines.nextStep(db, pipelineId, stageId))
-      if (!waits) await this.queue.enqueue("lemlist.auto_push", { leadId: l.id }, { db, createdById: move.by?.id ?? null, maxAttempts: 3, runAt: new Date(Date.now() + AUTO_SEND_GRACE_MS) })
+      if (!waits) await this.queueForReview(db, l, move.by ?? null, null)
     }
     // "Send a form" on the stage entered: the form's email with a personal link, 5 minutes later.
     for (const a of (entered?.actions ?? []) as StageAction[])
@@ -559,6 +562,8 @@ export class JourneyService {
   private async outreachWaiting(db: Db, l: Pick<Lead, "id" | "stage" | "lane" | "pipelineId" | "pipelineStageId">) {
     if (l.stage !== "target" || l.lane || !l.pipelineId) return false
     if (await this.pipelines.nextStep(db, l.pipelineId, l.pipelineStageId)) return false
+    // Already waiting for review, or approved and scheduled: nothing more to start here.
+    if (await db.outreachRelease.findFirst({ where: { leadId: l.id, status: { in: ["review", "scheduled"] } } })) return false
     return !(await db.outreachSend.findFirst({ where: { leadId: l.id, kind: "sequence", status: { not: "failed" } } }))
   }
 
@@ -571,8 +576,19 @@ export class JourneyService {
   /** The Target part is finished: the email sequence goes to lemlist (once), even when the Target stage doesn't name
    *  a template (the template matrix picks it by category, sub-category and lane). */
   private async startOutreach(db: Db, l: Lead & { brand: { name: string } }, by: RequestUser | null, note: string | null, ip: string | null) {
-    await this.queue.enqueue("lemlist.auto_push", { leadId: l.id, manual: true }, { db, createdById: by?.id ?? null, maxAttempts: 3, uniqueKey: `outreach:${l.id}:${l.pipelineStageId}`, runAt: new Date(Date.now() + AUTO_SEND_GRACE_MS) })
-    await this.audit.record({ actor: by ?? { label: "System (pipeline)" }, section: SECTION, action: `${l.brand.name}: Target steps finished; outreach queued for lemlist`, entityType: "lead", entityId: l.id, reason: note, ip }, db)
+    await this.queueForReview(db, l, by, note)
+    await this.audit.record({ actor: by ?? { label: "System (pipeline)" }, section: SECTION, action: `${l.brand.name}: Target steps finished; outreach waiting for review`, entityType: "lead", entityId: l.id, reason: note, ip }, db)
+  }
+
+  /** The lead's outreach waits for review and a launch date (one open review per lead). */
+  private async queueForReview(db: Db, l: Pick<Lead, "id" | "brandId">, by: RequestUser | null, note: string | null) {
+    const open = await db.outreachRelease.findFirst({ where: { leadId: l.id, status: { in: ["review", "scheduled"] } } })
+    if (open) return open
+    const sent = await db.outreachSend.findFirst({ where: { leadId: l.id, kind: "sequence", status: { not: "failed" } } })
+    if (sent) return null
+    const r = await db.outreachRelease.create({ data: { leadId: l.id, brandId: l.brandId, status: "review", note } })
+    await this.audit.record({ actor: by ?? { label: "System (pipeline)" }, section: SECTION, action: "Outreach waiting for review before sending", entityType: "lead", entityId: l.id, reason: note }, db)
+    return r
   }
 
   /**
