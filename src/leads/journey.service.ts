@@ -142,7 +142,7 @@ export class JourneyService {
     // Review & launch: where this lead's outreach is (waiting for review, scheduled, sent, or not sent).
     const rel = await this.prisma.outreachRelease.findFirst({ where: { leadId: l.id }, orderBy: { createdAt: "desc" } })
     return {
-      release: rel ? { id: rel.id, status: rel.status, launchDate: rel.launchDate, approvedBy: rel.approvedByLabel?.replace(/\s*<[^>]*>$/, "") ?? null, releasedAt: rel.releasedAt, note: rel.note, error: rel.error } : null,
+      release: rel ? { id: rel.id, kind: rel.kind.startsWith("step:") ? "step" : rel.kind, status: rel.status, launchDate: rel.launchDate, approvedBy: rel.approvedByLabel?.replace(/\s*<[^>]*>$/, "") ?? null, releasedAt: rel.releasedAt, note: rel.note, error: rel.error } : null,
       id: pl.id,
       name: pl.name,
       status: pl.status,
@@ -563,7 +563,7 @@ export class JourneyService {
     if (l.stage !== "target" || l.lane || !l.pipelineId) return false
     if (await this.pipelines.nextStep(db, l.pipelineId, l.pipelineStageId)) return false
     // Already waiting for review, or approved and scheduled: nothing more to start here.
-    if (await db.outreachRelease.findFirst({ where: { leadId: l.id, status: { in: ["review", "scheduled"] } } })) return false
+    if (await db.outreachRelease.findFirst({ where: { leadId: l.id, kind: "sequence", status: { in: ["review", "scheduled"] } } })) return false
     return !(await db.outreachSend.findFirst({ where: { leadId: l.id, kind: "sequence", status: { not: "failed" } } }))
   }
 
@@ -582,11 +582,11 @@ export class JourneyService {
 
   /** The lead's outreach waits for review and a launch date (one open review per lead). */
   private async queueForReview(db: Db, l: Pick<Lead, "id" | "brandId">, by: RequestUser | null, note: string | null) {
-    const open = await db.outreachRelease.findFirst({ where: { leadId: l.id, status: { in: ["review", "scheduled"] } } })
+    const open = await db.outreachRelease.findFirst({ where: { leadId: l.id, kind: "sequence", status: { in: ["review", "scheduled"] } } })
     if (open) return open
     const sent = await db.outreachSend.findFirst({ where: { leadId: l.id, kind: "sequence", status: { not: "failed" } } })
     if (sent) return null
-    const r = await db.outreachRelease.create({ data: { leadId: l.id, brandId: l.brandId, status: "review", note } })
+    const r = await db.outreachRelease.create({ data: { leadId: l.id, brandId: l.brandId, kind: "sequence", status: "review", note } })
     await this.audit.record({ actor: by ?? { label: "System (pipeline)" }, section: SECTION, action: "Outreach waiting for review before sending", entityType: "lead", entityId: l.id, reason: note }, db)
     return r
   }

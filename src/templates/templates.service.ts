@@ -445,14 +445,15 @@ export class TemplatesService {
 
   /** What a brand gets: the template and version for each kind, the reason, and every email filled in. */
   /** `opts.sequenceTemplateId`: another approved outreach template chosen at review instead of the matrix's. */
-  async forBrand(brandId: string, opts: { sequenceTemplateId?: string | null; kinds?: TemplateKind[] } = {}) {
+  async forBrand(brandId: string, opts: { sequenceTemplateId?: string | null; templateId?: string | null; kinds?: TemplateKind[] } = {}) {
     const v = await this.valuesFor(this.prisma, brandId)
     const reminderDays = await this.workTime.setting("booking.reminder_working_days", 3)
     const out = []
     for (const kind of opts.kinds ?? (["sequence", "booking"] as TemplateKind[])) {
       const r =
-        kind === "sequence" && opts.sequenceTemplateId
-          ? ({ ...(await this.named(opts.sequenceTemplateId, kind)), matchedBy: "chosen at review" } as unknown as Awaited<ReturnType<TemplatesService["resolve"]>>)
+        // A template chosen at review (or named by the pipeline): `templateId` for the one kind asked for.
+        (opts.templateId && opts.kinds?.length === 1) || (kind === "sequence" && opts.sequenceTemplateId)
+          ? ({ ...(await this.named((opts.templateId && opts.kinds?.length === 1 ? opts.templateId : opts.sequenceTemplateId)!, kind)), matchedBy: "chosen at review" } as unknown as Awaited<ReturnType<TemplatesService["resolve"]>>)
           : await this.resolve(this.prisma, v.brand, kind)
       if (!r.template || !r.version) {
         out.push({ kind, template: null, version: null, matchedBy: null, tried: r.tried, steps: [], warnings: [`No ${kind === "sequence" ? "outreach" : "booking"} template fits this brand. Tried: ${r.tried.join("; ") || "nothing (the brand has no category)"}. Set one in Settings → Template matrix.`] })

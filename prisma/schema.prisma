@@ -1422,6 +1422,10 @@ model OutreachRelease {
   id              String    @id @default(uuid()) @db.Uuid
   leadId          String    @map("lead_id") @db.Uuid
   brandId         String    @map("brand_id") @db.Uuid
+  /// Which emails: sequence (the outreach) | booking | nurture | step:<pipeline stage id>
+  kind            String    @default("sequence")
+  /// For a pipeline step's emails: the step.
+  stageId         String?   @map("stage_id") @db.Uuid
   /// review | scheduled | released | cancelled
   status          String    @default("review")
   /// Another approved outreach template instead of the one the matrix picks (null: the matrix).
@@ -1445,5 +1449,6 @@ model OutreachRelease {
 
   @@index([leadId])
   @@index([status])
+  @@index([leadId, kind])
   @@map("outreach_release")
 }

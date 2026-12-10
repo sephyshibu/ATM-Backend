@@ -30,6 +30,12 @@ const MAX_STEPS = 15
 const MAX_EXTRA = 5
 const OPEN = ["review", "scheduled"]
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/
+/** Which emails a review is for. */
+const kindOf = (k: string) => (k.startsWith("step:") ? "step" : k === "booking" || k === "nurture" ? k : "sequence")
+const KIND_LABEL: Record<string, string> = { sequence: "Outreach", booking: "Booking emails", nurture: "Nurture emails", step: "Step emails" }
+const tplKindOf = (k: string) => (kindOf(k) === "booking" ? ("booking" as const) : ("sequence" as const))
+/** Replies are answered fast: booking, nurture and step emails default to today; the outreach to next Monday. */
+const urgent = (k: string) => kindOf(k) !== "sequence"
 const showDay = (d: string) => new Date(`${d}T00:00:00Z`).toLocaleDateString("en-GB", { day: "numeric", month: "short", timeZone: "UTC" })
 
 @Injectable()
@@ -47,9 +53,11 @@ export class ReleaseService {
     if (!me.permissions.has("outreach.approve_batch")) throw forbidden("Your roles don't allow approving outreach (\"Approve the weekly batch\").")
   }
 
-  /** Next Monday in the company time zone (a Monday today: the Monday after). */
-  async defaultLaunch() {
+  /** Next Monday in the company time zone (a Monday today: the Monday after); for replies (booking, nurture, step
+   *  emails), today. Never in the quiet period. */
+  async defaultLaunch(kind = "sequence") {
     const today = localDate(new Date(), await this.workTime.timezone())
+    if (urgent(kind)) return (await this.workTime.quietOn(today))?.resume ?? today
     const wd = weekdayOf(today) // 1 Monday … 7 Sunday
     const monday = addDays(today, ((8 - wd) % 7) || 7)
     // Not in the quiet period: then the day emails start again.
@@ -103,7 +111,7 @@ export class ReleaseService {
     const rows = await this.prisma.outreachRelease.findMany({ where: { status: { in: want } }, orderBy: [{ launchDate: "asc" }, { createdAt: "asc" }], take: 300 })
     const leads = await this.prisma.lead.findMany({
       where: { id: { in: rows.map((r) => r.leadId) } },
-      select: { id: true, stage: true, lane: true, closedAt: true, brand: { select: { id: true, name: true, domain: true, categoryCode: true, subCategoryCode: true, routingCode: true, ownerId: true } } },
+      select: { id: true, stage: true, lane: true, closedAt: true, pipelineStageId: true, brand: { select: { id: true, name: true, domain: true, categoryCode: true, subCategoryCode: true, routingCode: true, ownerId: true } } },
     })
     const byLead = new Map(leads.map((l) => [l.id, l]))
     const templates = await this.prisma.emailTemplate.findMany({ where: { id: { in: rows.map((r) => r.templateId).filter((x): x is string => !!x) } }, select: { id: true, name: true } })
@@ -111,14 +119,16 @@ export class ReleaseService {
     const out = []
     for (const r of rows) {
       const l = byLead.get(r.leadId)
-      if (OPEN.includes(r.status) && (!l || l.stage !== "target" || l.lane || l.closedAt)) {
-        await this.prisma.outreachRelease.update({ where: { id: r.id }, data: { status: "cancelled", note: "The lead left Target before it was sent.", token: { increment: 1 } } })
+      if (OPEN.includes(r.status) && (!l || !this.outreach.isDue(l, r.kind, r.stageId))) {
+        await this.prisma.outreachRelease.update({ where: { id: r.id }, data: { status: "cancelled", note: `The lead moved on before its ${KIND_LABEL[kindOf(r.kind)].toLowerCase()} were sent.`, token: { increment: 1 } } })
         if (!want.includes("cancelled")) continue
       }
       out.push({
         id: r.id,
         leadId: r.leadId,
         status: r.status,
+        kind: kindOf(r.kind),
+        kindLabel: KIND_LABEL[kindOf(r.kind)],
         brand: l?.brand ?? null,
         template: r.templateId ? (tName.get(r.templateId) ?? "Another template") : null,
         extraSteps: ((r.extraSteps ?? []) as ExtraStep[]).length,
@@ -139,17 +149,20 @@ export class ReleaseService {
     const r = await this.prisma.outreachRelease.findUnique({ where: { id } })
     if (!r) throw notFound("That review")
     const brand = await this.prisma.brand.findUnique({ where: { id: r.brandId }, select: { id: true, name: true, domain: true } })
-    const fb = await this.templates.forBrand(r.brandId, { sequenceTemplateId: r.templateId, kinds: ["sequence"] })
+    const lead = await this.prisma.lead.findUnique({ where: { id: r.leadId }, select: { pipelineId: true } })
+    const plan = await this.outreach.reviewPlan({ pipelineId: lead?.pipelineId ?? null }, r.kind, r.stageId)
+    const fb = await this.templates.forBrand(r.brandId, { kinds: [plan.tplKind], templateId: r.templateId ?? plan.templateId })
     const seq = fb.results[0]
     const extra = (r.extraSteps ?? []) as ExtraStep[]
     const edits = (r.stepEdits ?? []) as StepEdit[]
-    const base = seq?.steps ?? []
+    // Booking emails: email 1, then the reminder once per reminder (as they're sent).
+    const base = plan.kind === "booking" ? this.outreach.expandBooking(seq?.steps ?? [], plan.rule, plan.wait) : (seq?.steps ?? [])
     const rv = await this.outreach.reviewedSteps(r.brandId, base, extra, edits)
     const steps = rv.steps
     // When the first email goes: the launch date's working day in the contact's time zone, and that time for us.
     const zone = await this.outreach.zoneOfPerson(fb.contact?.id)
     const companyTz = await this.workTime.timezone()
-    const day = r.launchDate ?? (await this.defaultLaunch())
+    const day = r.launchDate ?? (await this.defaultLaunch(r.kind))
     const at = await this.outreach.launchAt(day, zone.tz)
     const sendAt = { ...zone, date: day, theirTime: clockIn(at, zone.tz).time, companyTz, ours: clockIn(at, companyTz) }
     const warnings = [...(seq?.warnings ?? [])]
@@ -159,17 +172,19 @@ export class ReleaseService {
     for (const p of rv.problems) warnings.push(p)
     // The approved outreach templates to switch to.
     const options = await this.prisma.emailTemplate.findMany({
-      where: { kind: "sequence", archivedAt: null, versions: { some: { status: "approved" } } },
+      where: { kind: plan.tplKind, archivedAt: null, versions: { some: { status: "approved" } } },
       orderBy: { name: "asc" },
       select: { id: true, name: true, versions: { where: { status: "approved" }, select: { version: true, steps: true } } },
     })
     return {
+      kind: plan.kind,
+      kindLabel: KIND_LABEL[plan.kind],
       release: { id: r.id, leadId: r.leadId, status: r.status, templateId: r.templateId, extraSteps: extra, stepEdits: edits, launchDate: r.launchDate, note: r.note, error: r.error, approvedBy: r.approvedByLabel, approvedAt: r.approvedAt, releasedAt: r.releasedAt },
       brand,
       contact: fb.contact,
       template: seq?.template ?? null,
       version: seq?.version ?? null,
-      matchedBy: seq?.matchedBy ?? null,
+      matchedBy: !r.templateId && plan.templateId ? "named by the pipeline" : (seq?.matchedBy ?? null),
       steps,
       sendAt,
       templateSteps: base.length,
@@ -178,7 +193,7 @@ export class ReleaseService {
       warnings,
       check: seq && "check" in seq ? seq.check : null,
       templates: options.map((t) => ({ id: t.id, name: t.name, version: t.versions[0]?.version ?? null, steps: ((t.versions[0]?.steps ?? []) as unknown[]).length })),
-      defaultLaunch: await this.defaultLaunch(),
+      defaultLaunch: await this.defaultLaunch(r.kind),
       today: await this.today(),
       maxExtra: MAX_EXTRA,
     }
@@ -194,8 +209,8 @@ export class ReleaseService {
     const changes: string[] = []
     if (dto.templateId !== undefined && dto.templateId !== r.templateId) {
       if (dto.templateId) {
-        const t = await this.prisma.emailTemplate.findFirst({ where: { id: dto.templateId, kind: "sequence", archivedAt: null, versions: { some: { status: "approved" } } }, select: { name: true } })
-        if (!t) throw badRequest("Pick an outreach template with an approved version.")
+        const t = await this.prisma.emailTemplate.findFirst({ where: { id: dto.templateId, kind: tplKindOf(r.kind), archivedAt: null, versions: { some: { status: "approved" } } }, select: { name: true } })
+        if (!t) throw badRequest(`Pick ${tplKindOf(r.kind) === "booking" ? "a booking" : "an outreach"} template with an approved version.`)
         changes.push(`template: ${t.name}`)
       } else changes.push("template: the matrix's")
       data.templateId = dto.templateId
@@ -246,19 +261,21 @@ export class ReleaseService {
     if (!r) throw notFound("That review")
     if (!OPEN.includes(r.status)) throw conflict(r.status === "released" ? "It's already in lemlist." : "It was cancelled.")
     const lead = await this.prisma.lead.findUnique({ where: { id: r.leadId }, include: { brand: { select: { name: true } } } })
-    if (!lead || lead.stage !== "target" || lead.lane || lead.closedAt) throw conflict("The lead isn't at Target any more.")
+    if (!lead || !this.outreach.isDue(lead, r.kind, r.stageId)) throw conflict(`The lead has moved on, so its ${KIND_LABEL[kindOf(r.kind)].toLowerCase()} aren't sent.`)
     // Checked now, so problems show at review rather than on the launch day.
-    const p = await this.templates.forPush(r.brandId, "sequence", r.templateId)
+    const plan = await this.outreach.reviewPlan(lead, r.kind, r.stageId)
+    const p = await this.templates.forPush(r.brandId, plan.tplKind, r.templateId ?? plan.templateId)
     if (!p.ok) throw badRequest(`${lead.brand.name} can't be approved yet: ${p.problems.join(" ")}`)
     const extra = (r.extraSteps ?? []) as ExtraStep[]
-    if (p.steps.length + extra.length > MAX_STEPS) throw badRequest(`A sequence can have at most ${MAX_STEPS} steps, extra emails included.`)
+    const baseCount = plan.kind === "booking" ? this.outreach.expandBooking(p.steps, plan.rule, plan.wait).length : p.steps.length
+    if (baseCount + extra.length > MAX_STEPS) throw badRequest(`A sequence can have at most ${MAX_STEPS} steps, extra emails included.`)
     // The start of the contact's working day, in their time zone.
     const zone = await this.outreach.zoneOfPerson(p.contact.id)
     const runAt = await this.outreach.launchAt(launchDate, zone.tz)
     const updated = await this.prisma.$transaction(async (tx) => {
       const u = await tx.outreachRelease.update({ where: { id }, data: { status: "scheduled", launchDate, token: { increment: 1 }, approvedById: me.id, approvedByLabel: actorLabel(me), approvedAt: new Date(), error: null } })
       await this.queue.enqueue("outreach.release", { releaseId: id, token: u.token }, { db: tx, runAt: runAt.getTime() > Date.now() ? runAt : new Date(), maxAttempts: 3, createdById: me.id })
-      await this.audit.record({ actor: me, section: SECTION, action: `${lead.brand.name}: outreach approved, launches ${launchDate} (${p.templateName} v${p.version}${extra.length ? ` + ${extra.length} extra email${extra.length === 1 ? "" : "s"}` : ""})`, entityType: "lead", entityId: r.leadId, ip }, tx)
+      await this.audit.record({ actor: me, section: SECTION, action: `${lead.brand.name}: ${KIND_LABEL[kindOf(r.kind)].toLowerCase()} approved, launches ${launchDate} (${p.templateName} v${p.version}${extra.length ? ` + ${extra.length} extra email${extra.length === 1 ? "" : "s"}` : ""})`, entityType: "lead", entityId: r.leadId, ip }, tx)
       return u
     })
     return { ok: true, launchDate: updated.launchDate, message: `${lead.brand.name} approved. The first email goes on ${launchDate}${launchDate === (await this.today()) ? " (today)" : ""}.` }
@@ -296,7 +313,7 @@ export class ReleaseService {
     const r = await this.prisma.outreachRelease.findUnique({ where: { id } })
     if (!r) throw notFound("That review")
     if (r.status !== "cancelled") throw conflict("Only a cancelled review can go back to review.")
-    if (await this.prisma.outreachRelease.findFirst({ where: { leadId: r.leadId, status: { in: OPEN } } })) throw conflict("The lead already has an open review.")
+    if (await this.prisma.outreachRelease.findFirst({ where: { leadId: r.leadId, kind: r.kind, status: { in: OPEN } } })) throw conflict("The lead already has an open review for these emails.")
     await this.prisma.outreachRelease.update({ where: { id }, data: { status: "review", token: { increment: 1 }, approvedById: null, approvedByLabel: null, approvedAt: null } })
     await this.audit.record({ actor: me, section: SECTION, action: "Outreach back to review", entityType: "lead", entityId: r.leadId, ip })
     return this.get(id)
