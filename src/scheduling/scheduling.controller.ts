@@ -4,7 +4,7 @@ import type { Response } from "express"
 
 import { CurrentUser, Public, RequirePermissions } from "../common/decorators"
 import { requestIp, type AppRequest, type RequestUser } from "../common/request-user"
-import { BookDto, CancelDto, EventTypeDto, RescheduleDto } from "./scheduling.dto"
+import { BookDto, CancelDto, EventTypeDto, LinkBrandDto, RescheduleDto } from "./scheduling.dto"
 import { SchedulingService } from "./scheduling.service"
 
 // Booking pages. Signed-in people manage their own booking pages, bookings and Google Calendar link (each person
@@ -75,6 +75,12 @@ export class SchedulingController {
   @RequirePermissions("records.view")
   bookings(@CurrentUser() me: RequestUser, @Query("when") when?: string) {
     return this.s.bookings(me, when === "past" || when === "cancelled" ? when : "upcoming")
+  }
+
+  @Post("bookings/:id/link")
+  @RequirePermissions("records.view")
+  link(@Param("id", ParseUUIDPipe) id: string, @Body() dto: LinkBrandDto, @CurrentUser() me: RequestUser, @Req() req: AppRequest) {
+    return this.s.linkBrand(id, dto.brandId, me, requestIp(req))
   }
 
   @Post("bookings/:id/cancel")

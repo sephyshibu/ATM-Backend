@@ -11,7 +11,7 @@ import { localDate, zonedToUtc } from "../jobs/clock"
 import { MailService } from "../mail/mail.service"
 import { JourneyService } from "../leads/journey.service"
 import { PrismaService } from "../prisma/prisma.service"
-import { calendarKeyConfigured, decryptSecret, encryptSecret, signState, verifyState } from "./crypto"
+import { calendarKeyConfigured, decryptSecret, encryptSecret, signState, verifyBrandRef, verifyState } from "./crypto"
 import * as google from "./google-calendar"
 import type { BookDto, EventTypeDto, QuestionDto } from "./scheduling.dto"
 import { computeSlots } from "./slots"
@@ -389,6 +389,24 @@ export class SchedulingService {
     }
   }
 
+  /**
+   * Ties a booking with no brand (someone booked with an email the CRM doesn't know) to a brand by hand. The brand's
+   * Warm lead then moves to Hot, as if the booking had matched. The host's own bookings only.
+   */
+  async linkBrand(id: string, brandId: string, me: RequestUser, ip: string | null) {
+    const b = await this.prisma.booking.findUnique({ where: { id }, include: { eventType: { select: { name: true } } } })
+    if (!b || b.hostUserId !== me.id) throw notFound("That booking")
+    if (b.brandId) throw conflict("That booking is already linked to a brand.")
+    const brand = await this.prisma.brand.findFirst({ where: { id: brandId, archivedAt: null }, select: { id: true, name: true } })
+    if (!brand) throw notFound("That brand")
+    await this.prisma.$transaction(async (tx) => {
+      await tx.booking.update({ where: { id }, data: { brandId: brand.id } })
+      await this.audit.record({ actor: me, section: SECTION, action: `Linked ${b.inviteeName}'s ${b.eventType.name} booking to ${brand.name}`, entityType: "booking", entityId: id, after: brand.name, ip }, tx)
+    })
+    if (b.status === "confirmed") await this.bookedOnJourney(brand.id, b.id, `${b.inviteeName} booked ${b.eventType.name} (linked by ${me.name})`)
+    return { ok: true, brand }
+  }
+
   async hostCancel(id: string, reason: string | undefined, me: RequestUser, ip: string | null) {
     const b = await this.prisma.booking.findUnique({ where: { id }, include: { eventType: true } })
     if (!b || b.hostUserId !== me.id) throw notFound("That booking")
@@ -517,6 +535,11 @@ export class SchedulingService {
     const candidates = await this.prisma.person.findMany({ where: { email, archivedAt: null }, orderBy: { createdAt: "desc" }, select: { id: true, organisation: { select: { archivedAt: true } }, brands: { where: { removedAt: null }, orderBy: [{ isPrimary: "desc" }, { addedAt: "asc" }], select: { brandId: true, brand: { select: { archivedAt: true } } } } } })
     const live = candidates.find((p) => !isStaleContact(p)) ?? candidates[0] ?? null
     const person = live ? { id: live.id, brands: live.brands.filter((b) => !b.brand.archivedAt) } : null
+    // The brand: from the signed code in the booking link of a brand's email (whoever books, with any email), else
+    // from the booker's email.
+    const refId = verifyBrandRef(dto.ref)
+    const refBrand = refId ? await this.prisma.brand.findFirst({ where: { id: refId, archivedAt: null }, select: { id: true, name: true } }) : null
+    const brandId = refBrand?.id ?? person?.brands[0]?.brandId ?? null
 
     const booking = await this.prisma.$transaction(async (tx) => {
       // One booking at a time per host (and co-host), so two people can't take the same time.
@@ -538,11 +561,11 @@ export class SchedulingService {
           meetingUrl: et.conferencing === "CUSTOM_LINK" ? et.customLink : null,
           manageToken: randomBytes(24).toString("base64url"),
           personId: person?.id ?? null,
-          brandId: person?.brands[0]?.brandId ?? null,
+          brandId,
         },
         include: { eventType: { select: { name: true } } },
       })
-      await this.audit.record({ actor: { label: `Booking page (${name} <${email}>)` }, section: SECTION, action: `${name} booked ${et.name}`, entityType: "booking", entityId: b.id, after: `${whenText(start, et.timezone)}${person ? "\nMatched to a person in Records" : ""}`, ip }, tx)
+      await this.audit.record({ actor: { label: `Booking page (${name} <${email}>)` }, section: SECTION, action: `${name} booked ${et.name}`, entityType: "booking", entityId: b.id, after: `${whenText(start, et.timezone)}${refBrand ? `\nBrand ${refBrand.name}, from the booking link in its email` : ""}${person ? "\nMatched to a person in Records" : ""}`, ip }, tx)
       return b
     })
 

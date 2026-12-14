@@ -1,3 +1,4 @@
+import { withBrandRef } from "../scheduling/crypto"
 import { Injectable } from "@nestjs/common"
 import type { EmailTemplateVersion, Prisma } from "@prisma/client"
 
@@ -418,7 +419,11 @@ export class TemplatesService {
       touchOne: touch && typeof touch.value === "string" ? touch.value.trim() : null,
       senderFirstName: owner ? owner.split(/\s+/)[0] : null,
       senderName: owner,
-      bookingLink: (await this.workTime.setting("booking.url", "")) || null,
+      // The booking page link, with this brand's signed code: a booking through it is tied to the brand.
+      bookingLink: await (async () => {
+        const url = String((await this.workTime.setting("booking.url", "")) || "")
+        return url ? withBrandRef(url, b.id) : null
+      })(),
     }
     return {
       brand: b,

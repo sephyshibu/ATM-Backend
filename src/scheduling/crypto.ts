@@ -57,3 +57,42 @@ export function verifyState(state: string, maxAgeMs = 10 * 60 * 1000): string | 
     return null
   }
 }
+
+// Booking links in a brand's emails carry a signed code for that brand ("?ref="), so a booking made through the link
+// is tied to the brand whoever books and with whatever email. Its own key (derived like the state key, separately),
+// so a booking code can never be used as a calendar state or the other way round. Not a secret: it names the brand
+// only, and the signature stops anyone making one for another brand.
+const refKey = () => createHash("sha256").update(Buffer.concat([Buffer.from("atm-booking-ref:"), encKey()])).digest()
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+export function signBrandRef(brandId: string): string | null {
+  if (!calendarKeyConfigured() || !UUID.test(brandId)) return null
+  return `${brandId}.${createHmac("sha256", refKey()).update(brandId).digest("base64url").slice(0, 22)}`
+}
+
+/** The brand id from a booking-link code, or null when missing, malformed or forged. */
+export function verifyBrandRef(ref: string | null | undefined): string | null {
+  try {
+    if (!ref || !calendarKeyConfigured() || ref.length > 100) return null
+    const [brandId, sig] = ref.split(".")
+    if (!brandId || !sig || !UUID.test(brandId)) return null
+    const a = Buffer.from(sig)
+    const b = Buffer.from(createHmac("sha256", refKey()).update(brandId).digest("base64url").slice(0, 22))
+    return a.length === b.length && timingSafeEqual(a, b) ? brandId : null
+  } catch {
+    return null
+  }
+}
+
+/** A booking page link with the brand's code added. */
+export function withBrandRef(url: string, brandId: string): string {
+  const ref = signBrandRef(brandId)
+  if (!ref) return url
+  try {
+    const u = new URL(url)
+    u.searchParams.set("ref", ref)
+    return u.toString()
+  } catch {
+    return `${url}${url.includes("?") ? "&" : "?"}ref=${encodeURIComponent(ref)}`
+  }
+}

@@ -49,6 +49,12 @@ export class BookDto {
   @IsString() @MaxLength(40) start!: string
   @Transform(trim) @IsOptional() @IsString() @MaxLength(80) timezone?: string
   @IsOptional() @IsObject() answers?: Record<string, unknown>
+  /** The signed brand code from a booking link in a brand's email (?ref=). */
+  @IsOptional() @IsString() @MaxLength(100) ref?: string
+}
+
+export class LinkBrandDto {
+  @IsUUID() brandId!: string
 }
 
 export class RescheduleDto {
