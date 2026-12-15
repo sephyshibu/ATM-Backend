@@ -1426,6 +1426,8 @@ model OutreachRelease {
   kind            String    @default("sequence")
   /// For a pipeline step's emails: the step.
   stageId         String?   @map("stage_id") @db.Uuid
+  /// The lemlist team member (usr_…) whose LinkedIn does the LinkedIn steps; empty: Settings → Outreach's default.
+  linkedinSenderId String?  @map("linkedin_sender_id")
   /// review | scheduled | released | cancelled
   status          String    @default("review")
   /// Another approved outreach template instead of the one the matrix picks (null: the matrix).
@@ -1451,4 +1453,124 @@ model OutreachRelease {
   @@index([status])
   @@index([leadId, kind])
   @@map("outreach_release")
+}
+
+// ---------------------------------------------------------------- Replies, tasks and notifications
+
+/// A task found in a brand's reply (or added by hand): who does it, by when, and when it was done.
+model WorkTask {
+  id               String    @id @default(uuid()) @db.Uuid
+  leadId           String?   @map("lead_id") @db.Uuid
+  brandId          String?   @map("brand_id") @db.Uuid
+  title            String
+  details          String    @default("")
+  /// open | done | cancelled
+  status           String    @default("open")
+  /// YYYY-MM-DD
+  dueDate          String?   @map("due_date")
+  assigneeId       String?   @map("assignee_id") @db.Uuid
+  /// The reply it came from (lemlist activity act_…) and its first words.
+  sourceActivityId String?   @map("source_activity_id")
+  sourceExcerpt    String?   @map("source_excerpt")
+  createdById      String    @map("created_by_id") @db.Uuid
+  createdAt        DateTime  @default(now()) @map("created_at")
+  updatedAt        DateTime  @updatedAt @map("updated_at")
+  doneAt           DateTime? @map("done_at")
+  doneById         String?   @map("done_by_id") @db.Uuid
+  doneNote         String?   @map("done_note")
+
+  files            WorkTaskFile[]
+
+  @@index([assigneeId, status])
+  @@index([brandId])
+  @@map("work_task")
+}
+
+/// A file attached to a task. The file is in S3 (private, encrypted); removed files are hidden, never deleted.
+model WorkTaskFile {
+  id          String    @id @default(uuid()) @db.Uuid
+  taskId      String    @map("task_id") @db.Uuid
+  fileName    String    @map("file_name")
+  /// pdf | docx | xlsx | pptx | csv | txt | png | jpg
+  fileType    String    @map("file_type")
+  contentType String    @map("content_type")
+  sizeBytes   Int       @map("size_bytes")
+  sha256      String
+  fileKey     String    @map("file_key")
+  /// uploading | stored | failed
+  status      String    @default("uploading")
+  uploadedById String   @map("uploaded_by_id") @db.Uuid
+  createdAt   DateTime  @default(now()) @map("created_at")
+  removedAt   DateTime? @map("removed_at")
+  removedById String?   @map("removed_by_id") @db.Uuid
+
+  task   WorkTask        @relation(fields: [taskId], references: [id])
+  shares WorkFileShare[]
+
+  @@index([taskId])
+  @@map("work_task_file")
+}
+
+/// A private download link for one file, put in an approved reply's email. Only the token's SHA-256 is kept.
+model WorkFileShare {
+  id             String    @id @default(uuid()) @db.Uuid
+  tokenHash      String    @unique @map("token_hash")
+  fileId         String    @map("file_id") @db.Uuid
+  draftId        String    @map("draft_id") @db.Uuid
+  expiresAt      DateTime  @map("expires_at")
+  revokedAt      DateTime? @map("revoked_at")
+  downloads      Int       @default(0)
+  lastDownloadAt DateTime? @map("last_download_at")
+  createdAt      DateTime  @default(now()) @map("created_at")
+
+  file WorkTaskFile @relation(fields: [fileId], references: [id])
+
+  @@index([fileId])
+  @@map("work_file_share")
+}
+
+/// A reply to a brand, written in the CRM and sent in the lemlist thread once an approver approves it.
+model ReplyDraft {
+  id                String    @id @default(uuid()) @db.Uuid
+  taskId            String?   @map("task_id") @db.Uuid
+  /// Files from its task sent with it (as private download links in the email).
+  fileIds           String[]  @default([]) @map("file_ids")
+  leadId            String?   @map("lead_id") @db.Uuid
+  brandId           String    @map("brand_id") @db.Uuid
+  /// The lemlist email it answers (act_…); empty: the latest one.
+  replyToActivityId String?   @map("reply_to_activity_id")
+  message           String
+  /// draft | pending | sent | rejected | failed
+  status            String    @default("draft")
+  authorId          String    @map("author_id") @db.Uuid
+  submittedAt       DateTime? @map("submitted_at")
+  reviewedById      String?   @map("reviewed_by_id") @db.Uuid
+  reviewedAt        DateTime? @map("reviewed_at")
+  reviewNote        String?   @map("review_note")
+  sentAt            DateTime? @map("sent_at")
+  sentTo            String?   @map("sent_to")
+  error             String?
+  createdAt         DateTime  @default(now()) @map("created_at")
+  updatedAt         DateTime  @updatedAt @map("updated_at")
+
+  @@index([brandId])
+  @@index([status])
+  @@index([authorId])
+  @@map("reply_draft")
+}
+
+/// Something for one person: a task given to them, a task done, a draft to approve, a draft sent.
+model Notification {
+  id        String    @id @default(uuid()) @db.Uuid
+  userId    String    @map("user_id") @db.Uuid
+  kind      String
+  title     String
+  body      String    @default("")
+  /// A page in the CRM, e.g. /my-day.
+  link      String?
+  readAt    DateTime? @map("read_at")
+  createdAt DateTime  @default(now()) @map("created_at")
+
+  @@index([userId, readAt])
+  @@map("notification")
 }

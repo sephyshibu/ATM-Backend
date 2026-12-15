@@ -187,6 +187,7 @@ export class ReleaseService {
       matchedBy: !r.templateId && plan.templateId ? "named by the pipeline" : (seq?.matchedBy ?? null),
       steps,
       sendAt,
+      linkedin: await this.linkedinChoice(base, r.linkedinSenderId),
       templateSteps: base.length,
       // The template's own emails (before this brand's edits), to start an edit from.
       templateEmails: base.map((s) => ({ step: s.step, name: s.name, channel: s.channel ?? "email", subject: s.subject, body: s.body, delayDays: s.delayDays })),
@@ -199,8 +200,25 @@ export class ReleaseService {
     }
   }
 
+  /**
+   * When the sequence has LinkedIn steps: the LinkedIn accounts in lemlist to pick from, the one chosen for this brand,
+   * and the default (Settings → Outreach).
+   */
+  private async linkedinChoice(steps: { channel?: string | null }[], chosen: string | null) {
+    if (!steps.some((s) => (s.channel ?? "email") !== "email")) return { hasSteps: false, accounts: [], chosen: null, defaultId: null, defaultName: null, error: null }
+    let accounts: Awaited<ReturnType<OutreachService["linkedinAccounts"]>> = []
+    let error: string | null = null
+    try {
+      accounts = await this.outreach.linkedinAccounts()
+    } catch (e) {
+      error = e instanceof Error ? e.message : "lemlist couldn't be reached."
+    }
+    const def = await this.outreach.linkedinDefault()
+    return { hasSteps: true, accounts, chosen, defaultId: def?.userId ?? null, defaultName: def?.name ?? null, error }
+  }
+
   /** Change the template, the extra steps, the launch date or the note. A scheduled one goes back to review. */
-  async update(id: string, dto: { templateId?: string | null; extraSteps?: ExtraStep[]; stepEdits?: StepEdit[]; launchDate?: string | null; note?: string | null }, me: RequestUser, ip: string | null) {
+  async update(id: string, dto: { templateId?: string | null; extraSteps?: ExtraStep[]; stepEdits?: StepEdit[]; linkedinSenderId?: string | null; launchDate?: string | null; note?: string | null }, me: RequestUser, ip: string | null) {
     this.canApprove(me)
     const r = await this.prisma.outreachRelease.findUnique({ where: { id } })
     if (!r) throw notFound("That review")
@@ -229,6 +247,14 @@ export class ReleaseService {
       if (extra.some((e) => !e.subject || !e.body)) throw badRequest("Each extra email needs a subject and a body.")
       data.extraSteps = extra as unknown as Prisma.InputJsonValue
       changes.push(`${extra.length} extra email${extra.length === 1 ? "" : "s"}`)
+    }
+    if (dto.linkedinSenderId !== undefined && (dto.linkedinSenderId || null) !== r.linkedinSenderId) {
+      if (dto.linkedinSenderId) {
+        const a = (await this.outreach.linkedinAccounts()).find((x) => x.userId === dto.linkedinSenderId)
+        if (!a) throw badRequest("That person has no LinkedIn account connected in lemlist.")
+        changes.push(`LinkedIn steps from ${a.name}'s LinkedIn`)
+      } else changes.push("LinkedIn steps from the default account")
+      data.linkedinSenderId = dto.linkedinSenderId || null
     }
     if (dto.stepEdits !== undefined) {
       const edits = dto.stepEdits

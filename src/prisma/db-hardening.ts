@@ -1,6 +1,6 @@
 import type { PrismaClient } from "@prisma/client"
 
-import { PERMISSIONS } from "../common/permissions"
+import { BUILT_IN_ROLES, PERMISSIONS } from "../common/permissions"
 
 // Run at every start-up (and by the seed). Both steps are safe to repeat.
 //
@@ -87,4 +87,35 @@ export async function syncPermissionCatalogue(prisma: PrismaClient) {
     await prisma.permission.upsert({ where: { key: p.key }, create: { key: p.key, ...data }, update: data })
   }
   await prisma.permission.updateMany({ where: { key: { notIn: [...known] }, retiredAt: null }, data: { retiredAt: new Date() } })
+  await addNewBuiltInRoles(prisma)
+}
+
+/**
+ * Built-in roles added after the first seed (for now, Task assignee): created once, if missing. Roles that exist are
+ * never changed here; they're edited in Settings → Roles & permissions.
+ */
+const LATER_ROLES = ["Task assignee"]
+async function addNewBuiltInRoles(prisma: PrismaClient) {
+  for (const r of BUILT_IN_ROLES.filter((x) => LATER_ROLES.includes(x.name))) {
+    const existing = await prisma.role.findFirst({ where: { name: r.name, builtIn: true }, include: { permissions: true } })
+    if (existing) {
+      // Task assignee as first made (15 Dec) also had "View brands and people", which shows every record. If nobody
+      // has changed the role since, it's narrowed to its tasks once; a role someone edited is left as they set it.
+      const keys = existing.permissions.map((p) => p.permissionKey).sort().join(",")
+      if (r.name === "Task assignee" && existing.version === 1 && keys === "records.view,work.tasks") {
+        await prisma.$transaction(async (tx) => {
+          await tx.rolePermission.delete({ where: { roleId_permissionKey: { roleId: existing.id, permissionKey: "records.view" } } })
+          await tx.role.update({ where: { id: existing.id }, data: { description: r.description, version: { increment: 1 } } })
+          await tx.auditEvent.create({ data: { actorLabel: "System", section: "Roles & permissions", action: `Task assignee: took away "View brands and people" (they see only their own tasks)`, entityType: "role", entityId: existing.id, before: "records.view, work.tasks", after: "work.tasks" } })
+        })
+      }
+      continue
+    }
+    const keys = r.permissions === "all" ? PERMISSIONS.filter((p) => !p.retired).map((p) => p.key) : r.permissions
+    await prisma.$transaction(async (tx) => {
+      const role = await tx.role.create({ data: { name: r.name, description: r.description, builtIn: true } })
+      await tx.rolePermission.createMany({ data: keys.map((k) => ({ roleId: role.id, permissionKey: k })) })
+      await tx.auditEvent.create({ data: { actorLabel: "System", section: "Roles & permissions", action: `Added the role ${r.name}`, entityType: "role", entityId: role.id, after: keys.join(", ") } })
+    })
+  }
 }

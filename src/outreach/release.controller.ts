@@ -25,6 +25,8 @@ class UpdateDto {
   @IsOptional() @IsUUID() templateId?: string | null
   @IsOptional() @IsArray() @ArrayMaxSize(5) @ValidateNested({ each: true }) @Type(() => ExtraStepDto) extraSteps?: ExtraStepDto[]
   @IsOptional() @IsArray() @ArrayMaxSize(15) @ValidateNested({ each: true }) @Type(() => StepEditDto) stepEdits?: StepEditDto[]
+  /** The lemlist team member (usr_…) whose LinkedIn does the LinkedIn steps; null: the default. */
+  @IsOptional() @IsString() @MaxLength(60) linkedinSenderId?: string | null
   @IsOptional() @Matches(/^\d{4}-\d{2}-\d{2}$/) launchDate?: string | null
   @Transform(trim) @IsOptional() @IsString() @MaxLength(500) note?: string | null
 }

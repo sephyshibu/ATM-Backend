@@ -30,6 +30,7 @@ export const PERMISSIONS: PermissionDef[] = [
   // Outreach
   { key: "outreach.approve_batch", group: "Outreach", label: "Approve the weekly batch", description: "Approve or hold brands before they go to lemlist." },
   { key: "outreach.handle_replies", group: "Outreach", label: "Handle replies", description: "Mark each reply's outcome and mark it answered." },
+  { key: "work.tasks", group: "Outreach", label: "Do tasks given to you", description: "See the tasks given to you (with the brand in brief and its conversation), attach files, write reply drafts (an approver checks each one before it goes) and mark them done. Moves no lead. Without View brands and people, this is all they see." },
   { key: "outreach.triage", group: "Outreach", label: "Triage enquiries", description: "Sort website enquiries: Fit, Prospective, Partner or Not relevant." },
 
   // Calls
@@ -71,6 +72,11 @@ export const BUILT_IN_ROLES: BuiltInRole[] = [
     name: "Research analyst",
     description: "Imports the Brand Register, enters and verifies facts, and sets desk gates.",
     permissions: ["records.view", "records.edit", "kb.import", "kb.enter_facts", "kb.verify_facts", "gates.edit_desk"],
+  },
+  {
+    name: "Task assignee",
+    description: "Sees only My day and the tasks given to them: each task with its brand in brief (stage, contact), the conversation, the reply draft (checked by an approver) and files. Can't open other records or move a lead.",
+    permissions: ["work.tasks"],
   },
   {
     name: "Admin",

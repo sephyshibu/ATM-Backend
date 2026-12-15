@@ -64,6 +64,17 @@ export class QuietPeriod extends Error {
 const SENDER_KEY = "lemlist.sender"
 /** The CRM's sender: a lemlist user and, when picked, the one mailbox that sends (null: any of theirs). */
 type Sender = { userId: string; name: string; email: string; mailboxId?: string | null; mailboxEmail?: string | null }
+/** The default LinkedIn account for LinkedIn steps: a lemlist team member with LinkedIn connected. */
+const LINKEDIN_KEY = "lemlist.linkedin_sender"
+type LinkedinSender = { userId: string; name: string; email: string }
+export type LinkedinAccount = { userId: string; name: string; email: string; problem: string | null; blocking: boolean }
+type SenderListItem = {
+  userId: string
+  name?: string
+  email?: string
+  channels?: { type: string; id?: string; label?: string; diagnostics?: { type: string; code?: string; message?: string; channelType?: string }[] }[]
+  diagnostics?: { type: string; code?: string; message?: string; channelType?: string }[]
+}
 type Mailbox = { id: string; email: string; provider: string | null; status: string | null }
 const HOOK_KEY = "lemlist.hook"
 export const AUTO_KEY = "outreach.auto"
@@ -107,6 +118,8 @@ const variantLabel = (variant: string) => {
  */
 const tzOfVariant = (variant: string) => /\|tz=([^~|]+)/.exec(variant)?.[1] ?? null
 const withTz = (variant: string, tz: string | null) => (tz ? `${variant}|tz=${tz}` : variant)
+/** The LinkedIn account chosen for the LinkedIn steps, when it isn't the email sender: "|li=usr_…" (its own campaign). */
+const liOf = (variant: string) => /(?:^|\|)li=([^~|]+)/.exec(variant)?.[1] ?? null
 const campaignName = (kind: Kind, templateName: string, version: number, variant = "") =>
   `[ATM CRM] ${kind === "booking" ? "Booking · " : kind === "nurture" ? "Nurture · " : kind === "step" ? "Step · " : ""}${templateName} · v${version}${variantLabel(variant)}${extraLabel(variant)}${tzOfVariant(variant) ? ` · ${tzOfVariant(variant)}` : ""}`.slice(0, 120)
 /**
@@ -285,7 +298,19 @@ export class OutreachService implements OnModuleInit {
       }
     }
     const brandNames = await this.prisma.brand.findMany({ where: { id: { in: recent.map((e) => e.brandId).filter((x): x is string => !!x) } }, select: { id: true, name: true } })
+    let linkedinAccounts: LinkedinAccount[] = []
+    let linkedinError: string | null = null
+    if (this.lemlist.configured && !connectionError) {
+      try {
+        linkedinAccounts = await this.linkedinAccounts()
+      } catch (e) {
+        linkedinError = e instanceof Error ? e.message : String(e)
+      }
+    }
     return {
+      linkedinSender: await this.state<LinkedinSender>(LINKEDIN_KEY),
+      linkedinAccounts,
+      linkedinError,
       configured: { apiKey: !!c.apiKey, webhookSecret: !!c.webhookSecret, webhookUrl: c.webhookUrl || null },
       keyHint: this.lemlist.keyHint(),
       team,
@@ -335,13 +360,73 @@ export class OutreachService implements OnModuleInit {
     for (const c of camps) {
       try {
         const v = await this.prisma.emailTemplateVersion.findUnique({ where: { id: c.templateVersionId }, select: { steps: true } })
-        await this.applySender(c.lemlistCampaignId, value, !c.variant.startsWith("r") && ((v?.steps ?? []) as { channel?: string }[]).some((x) => (x.channel ?? "email") !== "email"))
+        await this.applySender(c.lemlistCampaignId, value, !c.variant.startsWith("r") && !liOf(c.variant) && ((v?.steps ?? []) as { channel?: string }[]).some((x) => (x.channel ?? "email") !== "email"))
       } catch (e) {
         if (e instanceof LemlistError && e.status === 404) continue
         failed.push(`${c.name}: ${e instanceof Error ? e.message : String(e)}`)
       }
     }
     return { ...(await this.status()), switched: camps.length - failed.length, failed }
+  }
+
+  /**
+   * The team members with a LinkedIn account connected in lemlist (lemlist's sender list), with any problem lemlist
+   * reports on it (a disconnected account blocks sending; a warning doesn't).
+   */
+  async linkedinAccounts(): Promise<LinkedinAccount[]> {
+    if (!this.lemlist.configured) return []
+    const r = await this.lemlist.call<{ data?: { senders?: SenderListItem[] }; senders?: SenderListItem[] }>("GET", "/senders")
+    const senders = r?.data?.senders ?? r?.senders ?? []
+    return senders.flatMap((x) => {
+      const ch = (x.channels ?? []).find((c) => c.type === "linkedin")
+      if (!ch) return []
+      const diags = [...(ch.diagnostics ?? []), ...(x.diagnostics ?? []).filter((d) => !d.channelType || d.channelType === "linkedin")]
+      const bad = diags.find((d) => d.type === "error") ?? diags.find((d) => d.type === "warning")
+      return [{ userId: x.userId, name: x.name || x.email || x.userId, email: x.email ?? "", problem: bad ? bad.message || bad.code || "lemlist reports a problem" : null, blocking: diags.some((d) => d.type === "error") }]
+    })
+  }
+
+  /** The default LinkedIn account (Settings → Outreach), or null: the email sender's own LinkedIn. */
+  async linkedinDefault() {
+    return this.state<LinkedinSender>(LINKEDIN_KEY)
+  }
+
+  /** The default LinkedIn account for LinkedIn steps. New campaigns use it; a review can pick another per brand. */
+  async setLinkedinSender(userId: string | null, me: RequestUser, ip: string | null) {
+    if (!userId) {
+      await this.prisma.$transaction(async (tx) => {
+        await tx.integrationState.deleteMany({ where: { key: LINKEDIN_KEY } })
+        await this.audit.record({ actor: me, section: SECTION, action: "LinkedIn steps: back to the email sender's own LinkedIn", entityType: "integration", entityId: LINKEDIN_KEY, ip }, tx)
+      })
+      return this.status()
+    }
+    const a = (await this.linkedinAccounts()).find((x) => x.userId === userId)
+    if (!a) throw badRequest("That person has no LinkedIn account connected in lemlist.")
+    const value: LinkedinSender = { userId: a.userId, name: a.name, email: a.email }
+    await this.prisma.$transaction(async (tx) => {
+      await this.setState(tx, LINKEDIN_KEY, value, me.email)
+      await this.audit.record({ actor: me, section: SECTION, action: `LinkedIn steps: from ${a.name}'s LinkedIn by default`, entityType: "integration", entityId: LINKEDIN_KEY, ip }, tx)
+    })
+    return this.status()
+  }
+
+  /**
+   * Makes one LinkedIn account do every LinkedIn step of a campaign (lemlist's "Set Step Sender"). Needs lemlist's
+   * Email Pro plan or higher.
+   */
+  private async setLinkedinStepSender(lemlistCampaignId: string, userId: string) {
+    const seqs = await this.lemlist.call<Record<string, { _id: string; level: number; steps?: { _id?: string; type: string }[] }>>("GET", `/campaigns/${encodeURIComponent(lemlistCampaignId)}/sequences`)
+    const main = Object.values(seqs ?? {}).find((x) => x.level === 0)
+    if (!main) return
+    for (const step of main.steps ?? []) {
+      if (!step._id || !step.type.toLowerCase().startsWith("linkedin")) continue
+      try {
+        await this.lemlist.call("PUT", `/sequences/${encodeURIComponent(main._id)}/steps/${encodeURIComponent(step._id)}/sender`, { userId, channel: { type: "linkedin", id: userId } })
+      } catch (e) {
+        if (e instanceof LemlistError && e.status === 402) throw new Error("lemlist's plan doesn't allow choosing the LinkedIn account for a step (it needs Email Pro or higher).")
+        throw e
+      }
+    }
   }
 
   /** Puts the sender (and their chosen mailbox) on a campaign: lemlist's sender pool, replaced. */
@@ -584,6 +669,13 @@ export class OutreachService implements OnModuleInit {
       if (extra.length) variant = joinVariant(variant, plusVariant(extra.map((e) => ({ delay: Math.max(1, Math.round(e.delayDays || 1)), after: e.after ?? null })), templateSteps))
     }
     if (zone.tz !== (await this.workTime.timezone())) variant = withTz(variant, zone.tz)
+    // LinkedIn steps: the account chosen at review, else Settings → Outreach's default. Another person than the email
+    // sender gets its own campaign, whose LinkedIn steps that account does.
+    if (p.steps.some((x) => ((x as { channel?: string | null }).channel ?? "email") !== "email")) {
+      const li = release.linkedinSenderId ?? (await this.linkedinDefault())?.userId ?? null
+      const emailSender = await this.state<Sender>(SENDER_KEY)
+      if (li && li !== emailSender?.userId) variant = joinVariant(variant, `li=${li}`)
+    }
     const email = p.contact.email!.trim().toLowerCase()
     // One email, one brand: never sent for a second brand, whatever the campaign (another contact may hold the same
     // email from before this rule, or the email was sent for a brand it has since left).
@@ -961,7 +1053,10 @@ export class OutreachService implements OnModuleInit {
     }
     const sender = await this.state<Sender>(SENDER_KEY)
     await this.lemlist.call("PATCH", `/campaigns/${encodeURIComponent(c.lemlistCampaignId)}`, { stopOnEmailReplied: true })
-    if (sender) await this.applySender(c.lemlistCampaignId, sender, linkedin)
+    // LinkedIn steps: the chosen LinkedIn account (its own campaign), else the email sender's own LinkedIn.
+    const li = linkedin ? liOf(variant) : null
+    if (sender) await this.applySender(c.lemlistCampaignId, sender, linkedin && !li)
+    if (li) await this.setLinkedinStepSender(c.lemlistCampaignId, li)
     await this.autoReviewOn(c.lemlistCampaignId, c.name)
     // Not launched here: lemlist launches a campaign once it has leads (see launch()).
     return this.prisma.lemlistCampaign.update({ where: { id: c.id }, data: { state: "ready", sequenceId, stepsAdded: STEPS } })
@@ -1196,6 +1291,21 @@ export class OutreachService implements OnModuleInit {
       marked_not_interested: "Disqualified (not interested); its emails are stopped.",
     }
     let outcome = "Recorded on the timeline."
+    // A reply (or Interested / Not interested) proves the first touch went out, even if lemlist's "Email sent" event never
+    // reached the CRM (a webhook missed, or sent before the webhook was set up). Move the lead to Contacted first, once.
+    let contactedNote = ""
+    const REPLY_KINDS = ["reply_received", "marked_interested", "marked_not_interested"]
+    if (!atTarget && send.kind === "sequence" && move && REPLY_KINDS.includes(move)) {
+      const lead = await this.prisma.lead.findUnique({ where: { id: send.leadId }, select: { stage: true } })
+      if (lead?.stage === "target") {
+        try {
+          const r = (await this.journey.event(send.leadId, { type: "email_sent", eventKey: `lemlist:${e.activityId}:contacted`, note: `lemlist: ${eventLabel(e.type)} (the first email had gone out)` }, null, null)) as { ignored?: boolean }
+          if (!r.ignored) contactedNote = "Moved to Contacted. "
+        } catch (err) {
+          contactedNote = `Not moved to Contacted (${err instanceof Error ? err.message : String(err)}). `
+        }
+      }
+    }
     // The reply itself, when lemlist sends its text: shown on the lead's history (the full email stays in lemlist).
     const said = e.type === "emailsReplied" || e.type === "linkedinReplied" ? replyExcerpt(e.payload) : null
     // A custom step's own emails: Interested moves the lead on to its next stage; a reply alone is just recorded (mark it
@@ -1214,6 +1324,7 @@ export class OutreachService implements OnModuleInit {
       }
       if (move === "bounced" && send.personId) await this.prisma.person.update({ where: { id: send.personId }, data: { emailStatus: "bounced", emailCheck: "undeliverable", emailCheckedAt: new Date() } }).catch(() => undefined)
     }
+    outcome = contactedNote + outcome
     await this.prisma.lemlistEvent.update({ where: { id: e.id }, data: { status: "done", outcome: outcome.slice(0, 500), sendId: send.id, leadId: send.leadId, brandId: send.brandId, processedAt: new Date() } })
     return outcome
   }

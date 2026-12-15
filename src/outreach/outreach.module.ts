@@ -14,6 +14,6 @@ import { ReleaseService } from "./release.service"
   imports: [LeadsModule, TemplatesModule],
   controllers: [OutreachController, LemlistWebhookController, ReleaseController],
   providers: [OutreachService, LemlistClient, DeliverabilityService, EmailCheckService, ReleaseService],
-  exports: [OutreachService],
+  exports: [OutreachService, LemlistClient],
 })
 export class OutreachModule {}

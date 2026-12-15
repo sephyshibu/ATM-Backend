@@ -23,6 +23,7 @@ import { PipelinesModule } from "./pipelines/pipelines.module"
 import { FormsModule } from "./forms/forms.module"
 import { EnrichmentModule } from "./enrichment/enrichment.module"
 import { UsersModule } from "./users/users.module"
+import { WorkModule } from "./work/work.module"
 
 @Module({
   imports: [
@@ -44,6 +45,7 @@ import { UsersModule } from "./users/users.module"
     FormsModule,
     SchedulingModule,
     OutreachModule,
+    WorkModule,
     EnrichmentModule,
   ],
   controllers: [HealthController],

@@ -27,6 +27,9 @@ class SenderDto {
   /** The one mailbox that sends (usm_…); empty: any of the user's mailboxes. */
   @IsOptional() @IsString() @MaxLength(60) mailboxId?: string | null
 }
+class LinkedinSenderDto {
+  @IsOptional() @IsString() @MaxLength(60) userId?: string | null
+}
 class PauseDto {
   @IsBoolean() paused!: boolean
   @Transform(trim) @IsOptional() @IsString() @MaxLength(500) reason?: string
@@ -73,6 +76,13 @@ export class OutreachController {
   @RequirePermissions("settings.edit")
   sender(@Body() dto: SenderDto, @CurrentUser() me: RequestUser, @Req() req: AppRequest) {
     return this.o.setSender(dto.userId, dto.mailboxId || null, me, requestIp(req))
+  }
+
+  /** The default LinkedIn account for LinkedIn steps (a lemlist team member with LinkedIn connected); null: the sender's. */
+  @Post("linkedin-sender")
+  @RequirePermissions("settings.edit")
+  linkedinSender(@Body() dto: LinkedinSenderDto, @CurrentUser() me: RequestUser, @Req() req: AppRequest) {
+    return this.o.setLinkedinSender(dto.userId || null, me, requestIp(req))
   }
 
   @Post("webhook")
